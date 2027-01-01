@@ -2964,8 +2964,20 @@ fn render_char(
             for py in (gy as i32 - 1)..((gy + gh) as i32 + 1) {
                 let shear = if italic { ((baseline - py as f32) * 0.18) as i32 } else { 0 };
                 for px in (gx as i32 - 1)..((gx + gw) as i32 + 1) {
-                    let a = crate::drivers::vesa::font_aa::aa_sample(
-                        g, (px as f32 + 0.5 - gx) / gw, (py as f32 + 0.5 - gy) / gh);
+                    // Area supersample (bug 791): the 32px atlas is
+                    // downscaled to ~16px; a single bilinear tap
+                    // aliases into jagged stems. Average 3x3 taps
+                    // across the destination pixel footprint.
+                    let mut acc = 0u32;
+                    for sy in -1..=1 {
+                        for sx in -1..=1 {
+                            acc += crate::drivers::vesa::font_aa::aa_sample(
+                                g,
+                                (px as f32 + 0.5 + sx as f32 / 3.0 - gx) / gw,
+                                (py as f32 + 0.5 + sy as f32 / 3.0 - gy) / gh);
+                        }
+                    }
+                    let a = acc / 9;
                     if a > 0 && clip.contains(px + shear, py) {
                         fb.blend_pixel(px + shear, py, color, alpha * a / 255);
                     }

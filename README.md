@@ -100,6 +100,15 @@ Windows shell: packaging/windows/ (NSIS installer,
 default-browser capability registration only, signing
 route documented, Jeff's gate). Windows sandbox/update
 verify fail closed until AppContainer/CNG slices.
+Alpha.2 (1 Jan 2027, Jeff's Linux bug batch 788-795):
+address-bar editing keys (Ctrl+A/C/X/V, selection, host
+clipboard paste), loading bar, favourites bar + star,
+Chrome/Chromium/Brave favourites import
+(about:import-chrome), srcset/<picture> hero images,
+area-supersampled font rendering, drag scrolling
+(content follows pointer), and page keyboard dispatch
+(games/inputs/contenteditable receive keys; click fires
+on release so drags do not click).
 Not yet: passwords (audit first), per-tab DOM state,
 extensions, sync, signed release (Jeff's word).
 

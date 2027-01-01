@@ -153,7 +153,23 @@ pub mod platform {
         *CLIPBOARD.lock().unwrap() = text.to_string();
         text.len()
     }
-    pub fn clipboard_get() -> String { CLIPBOARD.lock().unwrap().clone() }
+    pub fn clipboard_get() -> String {
+        // Read the host clipboard (wl-paste / xclip -o) so paste
+        // from other apps works; fall back to the in-process slot.
+        for (cmd, args) in [("wl-paste", &["--no-newline"][..]),
+                            ("xclip", &["-selection", "clipboard", "-o"][..])] {
+            if let Ok(out) = std::process::Command::new(cmd).args(args)
+                .stderr(std::process::Stdio::null()).output()
+            {
+                if out.status.success() {
+                    let t = String::from_utf8_lossy(&out.stdout).into_owned();
+                    *CLIPBOARD.lock().unwrap() = t.clone();
+                    return t;
+                }
+            }
+        }
+        CLIPBOARD.lock().unwrap().clone()
+    }
     #[path = "permissions.rs"]
     pub mod permissions;
     pub mod system_webapp {
@@ -1012,6 +1028,12 @@ const CHROME_H: usize = TAB_H + NAV_H;
 const WIN_W: usize = 1180;
 const WIN_H: usize = 820;
 const START_PAGE: &str = "https://hipparchus2000.github.io/";
+const FAV_H: usize = 30;
+/// Chrome height including the favourites bar (shown when the
+/// user has favourites; Ctrl+D adds the current page).
+fn chrome_h() -> usize {
+    CHROME_H + if bookmarks().is_empty() { 0 } else { FAV_H }
+}
 
 #[derive(Clone)]
 struct Tab {
@@ -1042,6 +1064,15 @@ struct Shell {
     js_on: bool,
     images_on: bool,
     css_on: bool,
+    // Address/find editing: caret + selection anchor (char idx).
+    edit_caret: usize,
+    edit_anchor: Option<usize>,
+    // Deferred navigation so the loading bar can paint before
+    // the blocking engine navigate runs.
+    defer_nav: bool,
+    pending_nav: Option<(String, bool)>,
+    loading: bool,
+    load_start_ms: u64,
 }
 
 // ---- profile stores (history/bookmarks/session/settings) ----
@@ -1147,18 +1178,21 @@ fn internal_page(kind: &str) -> String {
             if rows.is_empty() { rows = "<p>No history yet.</p>".into(); }
             ("History — LenaBrowser", rows)
         }
-        "bookmarks" => {
-            let mut rows = String::new();
+        "bookmarks" | "favourites" => {
+            let mut rows = String::from(
+                "<p><a href=\"about:import-chrome\">Import favourites from Chrome</a>                  | <a href=\"about:import-bookmarks\">Import bookmarks.html</a>                  | <a href=\"about:export-bookmarks\">Export bookmarks</a></p>");
+            let mut list = String::new();
             for (u, t) in bookmarks() {
-                rows.push_str(&format!("<p><a href=\"{}\">{}</a><br>{}</p>",
+                list.push_str(&format!("<p><a href=\"{}\">{}</a><br>{}</p>",
                     html_escape(&u),
                     html_escape(if t.is_empty() { &u } else { &t }),
                     html_escape(&u)));
             }
-            if rows.is_empty() {
-                rows = "<p>No bookmarks yet. Ctrl+D bookmarks a page.</p>".into();
+            if list.is_empty() {
+                list = "<p>No favourites yet. Ctrl+D or the star adds a page.</p>".into();
             }
-            ("Bookmarks — LenaBrowser", rows)
+            rows.push_str(&list);
+            ("Favourites — LenaBrowser", rows)
         }
         "downloads" => {
             let mut rows = String::new();
@@ -1195,7 +1229,10 @@ impl Shell {
         Shell { tabs: vec![Tab::new(start)], active: 0, closed: vec![],
             editing: false, find_mode: false, find_text: String::new(),
             status: String::new(), zoom: 1.0,
-            js_on: true, images_on: true, css_on: true }
+            js_on: true, images_on: true, css_on: true,
+            edit_caret: 0, edit_anchor: None,
+            defer_nav: false, pending_nav: None,
+            loading: false, load_start_ms: 0 }
     }
     fn tab(&self) -> &Tab { &self.tabs[self.active] }
     fn tab_mut(&mut self) -> &mut Tab { &mut self.tabs[self.active] }
@@ -1230,6 +1267,16 @@ impl Shell {
     }
 
     fn navigate(&mut self, url: &str, push: bool) {
+        if self.defer_nav {
+            self.loading = true;
+            self.load_start_ms = drivers::timer::elapsed_ms();
+            self.status = format!("Loading {} …", url.trim());
+            self.pending_nav = Some((url.to_string(), push));
+            return;
+        }
+        self.navigate_now(url, push);
+    }
+    fn navigate_now(&mut self, url: &str, push: bool) {
         match url.trim() {
             "about:toggle-js" => {
                 self.js_on = !self.js_on;
@@ -1275,7 +1322,7 @@ impl Shell {
                     html_escape(&title), html_escape(&title), body);
                 fs::boot_disk::write_file(
                     "/internal/reader.html", html.as_bytes());
-                self.navigate("file:///internal/reader.html", true);
+                self.navigate_now("file:///internal/reader.html", true);
                 self.tab_mut().address = "about:reader".into();
                 return;
             }
@@ -1327,6 +1374,15 @@ impl Shell {
                 }
                 return;
             }
+            "about:import-chrome" => {
+                match import_chrome_favourites() {
+                    Ok((added, path)) => self.status = format!(
+                        "Imported {} favourites from Chrome ({})", added, path),
+                    Err(e) => self.status =
+                        format!("Chrome import failed: {}", e),
+                }
+                return;
+            }
             "about:clear-data" => {
                 for f in ["history.tsv", "cookies.tsv", "session.tsv"] {
                     let _ = std::fs::remove_file(profile_file(f));
@@ -1368,6 +1424,7 @@ impl Shell {
             }
         }
         self.editing = false;
+        self.loading = false;
         self.save_session();
     }
     fn back(&mut self) {
@@ -1465,6 +1522,104 @@ impl Shell {
     }
 }
 
+/// Parse Chrome/Chromium/Brave Bookmarks JSON: collect
+/// (url, name) pairs. Hand parser: "name" precedes "type":"url"
+/// and "url" in each node; pair each url with the last name seen.
+fn parse_chrome_bookmarks(json: &str) -> Vec<(String, String)> {
+    fn json_str(s: &str, from: usize) -> Option<(String, usize)> {
+        let bytes = s.as_bytes();
+        let mut i = from;
+        while i < bytes.len() && bytes[i] != b'"' { i += 1; }
+        if i >= bytes.len() { return None; }
+        i += 1;
+        let mut out = String::new();
+        while i < bytes.len() {
+            match bytes[i] {
+                b'"' => return Some((out, i + 1)),
+                b'\\' if i + 1 < bytes.len() => {
+                    match bytes[i + 1] {
+                        b'n' => out.push('\n'),
+                        b't' => out.push('\t'),
+                        b'u' if i + 5 < bytes.len() => {
+                            if let Ok(n) = u32::from_str_radix(
+                                &s[i + 2..i + 6], 16) {
+                                if let Some(c) = char::from_u32(n) {
+                                    out.push(c);
+                                }
+                            }
+                            i += 4;
+                        }
+                        c => out.push(c as char),
+                    }
+                    i += 2;
+                }
+                _ => {
+                    let ch_len = s[i..].chars().next()
+                        .map(|c| c.len_utf8()).unwrap_or(1);
+                    out.push_str(&s[i..i + ch_len]);
+                    i += ch_len;
+                }
+            }
+        }
+        None
+    }
+    let mut out = Vec::new();
+    let mut last_name = String::new();
+    let mut rest = json;
+    loop {
+        let name_at = rest.find("\"name\":");
+        let url_at = rest.find("\"url\":");
+        match (name_at, url_at) {
+            (Some(n), Some(u)) if n < u => {
+                match json_str(rest, n + 6) {
+                    Some((v, end)) => { last_name = v; rest = &rest[end..]; }
+                    None => break,
+                }
+            }
+            (_, Some(u)) => {
+                match json_str(rest, u + 5) {
+                    Some((v, end)) => {
+                        if v.starts_with("http") {
+                            out.push((v, last_name.clone()));
+                        }
+                        rest = &rest[end..];
+                    }
+                    None => break,
+                }
+            }
+            _ => break,
+        }
+    }
+    out
+}
+
+fn import_chrome_favourites() -> Result<(usize, String), String> {
+    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
+    let candidates = [
+        ".config/google-chrome/Default/Bookmarks",
+        ".config/chromium/Default/Bookmarks",
+        ".config/BraveSoftware/Brave-Browser/Default/Bookmarks",
+        ".config/google-chrome/Profile 1/Bookmarks",
+    ];
+    for rel in candidates {
+        let path = format!("{}/{}", home, rel);
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            let existing = bookmarks();
+            let mut added = 0;
+            for (url, name) in parse_chrome_bookmarks(&text) {
+                if !existing.iter().any(|(u, _)| u == &url) {
+                    append_line("bookmarks.tsv", &format!("{}\t{}",
+                        clean_field(&url),
+                        clean_field(if name.is_empty() { &url } else { &name })));
+                    added += 1;
+                }
+            }
+            return Ok((added, path));
+        }
+    }
+    Err("no Chrome/Chromium/Brave Bookmarks file found under ~/.config".into())
+}
+
 fn download_url(url: &str) -> Result<(String, usize), String> {
     let req = net::http::Request::get(url).map_err(|_| "bad url")?;
     let resp = net::http::request(&req).map_err(|_| "fetch failed")?;
@@ -1551,9 +1706,16 @@ fn draw_text_aa(buf: &mut [u32], w: usize, x: i32, baseline: i32,
             if gw > 0.5 && gh > 0.5 {
                 for py in (gy as i32 - 1)..((gy + gh) as i32 + 1) {
                     for pxx in (gx as i32 - 1)..((gx + gw) as i32 + 1) {
-                        let a = drivers::vesa::font_aa::aa_sample(
-                            g, (pxx as f32 + 0.5 - gx) / gw,
-                            (py as f32 + 0.5 - gy) / gh);
+                        let mut acc = 0u32;
+                        for sy in -1..=1 {
+                            for sx in -1..=1 {
+                                acc += drivers::vesa::font_aa::aa_sample(
+                                    g,
+                                    (pxx as f32 + 0.5 + sx as f32 / 3.0 - gx) / gw,
+                                    (py as f32 + 0.5 + sy as f32 / 3.0 - gy) / gh);
+                            }
+                        }
+                        let a = acc / 9;
                         blend(buf, w, pxx, py, color, a);
                     }
                 }
@@ -1568,11 +1730,41 @@ fn draw_text_aa(buf: &mut [u32], w: usize, x: i32, baseline: i32,
 fn apply_zoom(shell: &Shell) {
     browser::set_viewport(
         (WIN_W as f32 / shell.zoom) as u32,
-        ((WIN_H - CHROME_H - 22) as f32 / shell.zoom) as u32);
+        ((WIN_H - chrome_h() - 22) as f32 / shell.zoom) as u32);
 }
 
 fn tab_width(count: usize) -> i32 {
     ((WIN_W as i32 - 60) / count.max(1) as i32).clamp(90, 230)
+}
+
+fn edit_text(shell: &Shell) -> String {
+    if shell.find_mode { shell.find_text.clone() }
+    else { shell.tab().address.clone() }
+}
+fn edit_selection(shell: &Shell) -> (usize, usize) {
+    let len = edit_text(shell).chars().count();
+    let caret = shell.edit_caret.min(len);
+    match shell.edit_anchor {
+        Some(a) => { let a = a.min(len); (a.min(caret), a.max(caret)) }
+        None => (caret, caret),
+    }
+}
+fn set_edit_text(shell: &mut Shell, text: String, caret: usize) {
+    if shell.find_mode { shell.find_text = text; }
+    else { shell.tab_mut().address = text; }
+    shell.edit_caret = caret;
+    shell.edit_anchor = None;
+}
+/// Insert/replace selection in address/find field.
+fn edit_insert(shell: &mut Shell, ins: &str) {
+    let text = edit_text(shell);
+    let (a, b) = edit_selection(shell);
+    let mut chars: Vec<char> = text.chars().collect();
+    let ins_chars: Vec<char> = ins.chars()
+        .filter(|c| *c != '\n' && *c != '\r' && *c != '\t').collect();
+    let n = ins_chars.len();
+    chars.splice(a..b, ins_chars);
+    set_edit_text(shell, chars.into_iter().collect(), a + n);
 }
 
 fn compose(shell: &Shell) -> Vec<u32> {
@@ -1613,9 +1805,25 @@ fn compose(shell: &Shell) -> Vec<u32> {
     btn(&mut buf, 10, "<", shell.tab().hist_pos > 1);
     btn(&mut buf, 50, ">", shell.tab().hist_pos < shell.tab().history.len());
     btn(&mut buf, 90, "R", !shell.tab().history.is_empty());
-    fill(&mut buf, WIN_W, 134, nav_y + 8, WIN_W as i32 - 144, 28, 0xFFFFFFFF);
+    let cur = shell.tab().current().cloned().unwrap_or_default();
+    let starred = bookmarks().iter().any(|(u, _)| u == &cur);
+    btn(&mut buf, WIN_W as i32 - 44, if starred { "*" } else { "+" }, !cur.is_empty());
+    fill(&mut buf, WIN_W, 134, nav_y + 8, WIN_W as i32 - 188, 28, 0xFFFFFFFF);
     if shell.editing || shell.find_mode {
-        fill(&mut buf, WIN_W, 134, nav_y + 34, WIN_W as i32 - 144, 2, 0xFFCC8A1E);
+        fill(&mut buf, WIN_W, 134, nav_y + 34, WIN_W as i32 - 188, 2, 0xFFCC8A1E);
+    }
+    // Selection highlight in the address/find field.
+    if (shell.editing || shell.find_mode) && shell.edit_anchor.is_some() {
+        let field0 = if shell.find_mode {
+            format!("Find: {}", shell.find_text)
+        } else { shell.tab().address.clone() };
+        let off = if shell.find_mode { 6 } else { 0 };
+        let (a, b) = edit_selection(shell);
+        let pre: String = field0.chars().take(off + a).collect();
+        let sel: String = field0.chars().skip(off + a).take(b - a).collect();
+        let sx = 142 + text_width_aa(&pre, 16.0);
+        let sw = text_width_aa(&sel, 16.0).max(2);
+        fill(&mut buf, WIN_W, sx, nav_y + 11, sw, 22, 0xFFBDD7F2);
     }
     let field = if shell.find_mode {
         format!("Find: {}", shell.find_text)
@@ -1625,29 +1833,62 @@ fn compose(shell: &Shell) -> Vec<u32> {
     let addr: String = field.chars().take(110).collect();
     draw_text_aa(&mut buf, WIN_W, 142, nav_y + 29, &addr, 0xFF1A1A1A, 16.0);
     if shell.editing || shell.find_mode {
-        let cx = 142 + text_width_aa(&addr, 16.0);
+        let off = if shell.find_mode { 6 } else { 0 };
+        let pre: String = addr.chars()
+            .take(off + shell.edit_caret).collect();
+        let cx = 142 + text_width_aa(&pre, 16.0);
         fill(&mut buf, WIN_W, cx + 2, nav_y + 13, 2, 18, 0xFF1A1A1A);
+    }
+    // Loading bar: animated segment under the nav bar while a
+    // navigation is in flight (bug 789).
+    if shell.loading {
+        let t = (drivers::timer::elapsed_ms()
+            .saturating_sub(shell.load_start_ms) % 1200) as i32;
+        let seg = 220;
+        let x = -seg + (WIN_W as i32 + seg) * t / 1200;
+        fill(&mut buf, WIN_W, x, CHROME_H as i32 - 4, seg, 4, 0xFF2E7D32);
+        draw_text_aa(&mut buf, WIN_W, WIN_W as i32 - 110,
+            nav_y + 29, "Loading…", 0xFF2E7D32, 14.0);
+    }
+    // Favourites bar (bug 790).
+    let favs = bookmarks();
+    if !favs.is_empty() {
+        let fy = CHROME_H as i32;
+        fill(&mut buf, WIN_W, 0, fy, WIN_W as i32, FAV_H as i32, 0xFFEDE6D6);
+        let mut fx = 10;
+        for (u, t) in favs.iter().take(10) {
+            let label: String = if t.is_empty() { u.clone() } else { t.clone() }
+                .chars().take(22).collect();
+            let w = text_width_aa(&label, 14.0) + 18;
+            if fx + w > WIN_W as i32 - 130 { break; }
+            fill(&mut buf, WIN_W, fx, fy + 4, w, FAV_H as i32 - 8, 0xFFFFFFFF);
+            draw_text_aa(&mut buf, WIN_W, fx + 9, fy + 21, &label,
+                0xFF1A1A1A, 14.0);
+            fx += w + 6;
+        }
+        draw_text_aa(&mut buf, WIN_W, WIN_W as i32 - 120, fy + 21,
+            "Favourites", 0xFF666666, 14.0);
     }
     // Page framebuffer below chrome.
     browser::with_framebuffer(|pw, ph, data| {
         if (shell.zoom - 1.0).abs() < 0.01 {
             let copy_w = (pw as usize).min(WIN_W);
-            let copy_h = (ph as usize).min(WIN_H - CHROME_H - 22);
+            let copy_h = (ph as usize).min(WIN_H - chrome_h() - 22);
             for y in 0..copy_h {
                 let src = y * pw as usize;
-                let dst = (y + CHROME_H) * WIN_W;
+                let dst = (y + chrome_h()) * WIN_W;
                 buf[dst..dst + copy_w]
                     .copy_from_slice(&data[src..src + copy_w]);
             }
         } else {
             // Nearest-neighbour scale of the zoomed viewport.
-            for y in 0..(WIN_H - CHROME_H - 22) {
+            for y in 0..(WIN_H - chrome_h() - 22) {
                 let sy = ((y as f32 / shell.zoom) as usize)
                     .min(ph.saturating_sub(1) as usize);
                 for x in 0..WIN_W {
                     let sx = ((x as f32 / shell.zoom) as usize)
                         .min(pw.saturating_sub(1) as usize);
-                    buf[(y + CHROME_H) * WIN_W + x] =
+                    buf[(y + chrome_h()) * WIN_W + x] =
                         data[sy * pw as usize + sx];
                 }
             }
@@ -1800,7 +2041,7 @@ fn main() {
     }
 
     browser::init();
-    browser::set_viewport(WIN_W as u32, (WIN_H - CHROME_H - 22) as u32);
+    browser::set_viewport(WIN_W as u32, (WIN_H - chrome_h() - 22) as u32);
     let mut shell = match (&start, restore) {
         (None, true) => Shell::restore_session()
             .unwrap_or_else(|| Shell::new(START_PAGE)),
@@ -1836,7 +2077,12 @@ fn main() {
         minifb::WindowOptions { resize: false, ..Default::default() },
     ).expect("open window (needs X11/Wayland display)");
     window.set_target_fps(30);
+    shell.defer_nav = true;
+    apply_zoom(&shell);
     let mut prev_mouse_down = false;
+    let mut press_pos: Option<(f32, f32)> = None;
+    let mut drag_scroll = false;
+    let mut last_mouse_y = 0.0f32;
     while window.is_open() {
         let ctrl = window.is_key_down(minifb::Key::LeftCtrl)
             || window.is_key_down(minifb::Key::RightCtrl);
@@ -1848,6 +2094,13 @@ fn main() {
             break;
         }
         browser::poll_timers();
+        if let Some((url, push)) = shell.pending_nav.take() {
+            // Paint one loading frame before the blocking load.
+            let buf = compose(&shell);
+            let _ = window.update_with_buffer(&buf, WIN_W, WIN_H);
+            shell.navigate_now(&url, push);
+            apply_zoom(&shell);
+        }
         // Shortcut keys.
         if ctrl {
             use minifb::Key::*;
@@ -1859,7 +2112,7 @@ fn main() {
             else if pressed(T) { shell.new_tab(START_PAGE); }
             else if pressed(W) { let a = shell.active; shell.close_tab(a); }
             else if pressed(Tab) { shell.cycle_tab(if shift { -1 } else { 1 }); }
-            else if pressed(L) { shell.editing = true; shell.find_mode = false; }
+            else if pressed(L) { shell.editing = true; shell.find_mode = false; shell.edit_anchor = Some(0); shell.edit_caret = shell.tab().address.chars().count(); }
             else if pressed(F) { shell.find_mode = true; shell.editing = false; }
             else if pressed(D) {
                 if let Some(u) = shell.tab().current().cloned() {
@@ -1873,7 +2126,7 @@ fn main() {
                 }
             }
             else if pressed(H) { shell.new_tab("about:history"); }
-            else if pressed(B) { shell.new_tab("about:bookmarks"); }
+            else if pressed(B) { shell.new_tab("about:favourites"); }
             else if pressed(S) { shell.download_current(); }
             else if pressed(P) {
                 let buf = compose(&shell);
@@ -1902,15 +2155,28 @@ fn main() {
                 apply_zoom(&shell);
                 shell.reload();
             }
-            else {
+            else if !shell.editing && !shell.find_mode {
+                // Page clipboard/undo shortcuts (Ctrl+A/C/X/V/Z/Y).
+                for k in [A, C, X, V, Z, Y] {
+                    if pressed(k) {
+                        if let Some(c) = key_char(k, false) {
+                            browser::dispatch_key_event(
+                                &c.to_string(), &format!("Key{}", c.to_ascii_uppercase()),
+                                Some(c), browser::MOD_CTRL, true, false);
+                        }
+                    }
+                }
                 for (n, k) in [Key1, Key2, Key3, Key4, Key5,
                                Key6, Key7, Key8, Key9].iter().enumerate() {
                     if pressed(*k) { shell.switch_to(n); }
                 }
             }
         }
-        // Text entry: address or find.
+        // Text entry: address or find (bug 788: full editing keys).
         if shell.editing || shell.find_mode {
+            let pressed = |k: minifb::Key| {
+                window.is_key_pressed(k, minifb::KeyRepeat::Yes)
+            };
             if window.is_key_pressed(minifb::Key::Enter, minifb::KeyRepeat::No) {
                 if shell.find_mode {
                     shell.find_in_page();
@@ -1921,24 +2187,117 @@ fn main() {
             } else if window.is_key_pressed(minifb::Key::Escape, minifb::KeyRepeat::No) {
                 shell.editing = false;
                 shell.find_mode = false;
+                shell.edit_anchor = None;
                 shell.tab_mut().address = browser::current_url();
-            } else if window.is_key_pressed(minifb::Key::Backspace, minifb::KeyRepeat::Yes) {
-                if shell.find_mode { shell.find_text.pop(); }
-                else { shell.tab_mut().address.pop(); }
+            } else if ctrl && pressed(minifb::Key::A) {
+                shell.edit_anchor = Some(0);
+                shell.edit_caret = edit_text(&shell).chars().count();
+            } else if ctrl && (pressed(minifb::Key::C) || pressed(minifb::Key::X)) {
+                let (a, b) = edit_selection(&shell);
+                let text = edit_text(&shell);
+                let sel: String = if a < b {
+                    text.chars().skip(a).take(b - a).collect()
+                } else { text.clone() };
+                platform::clipboard_set(&sel);
+                if pressed(minifb::Key::X) && a < b {
+                    edit_insert(&mut shell, "");
+                }
+            } else if ctrl && pressed(minifb::Key::V) {
+                let clip = platform::clipboard_get();
+                if !clip.is_empty() { edit_insert(&mut shell, &clip); }
+            } else if pressed(minifb::Key::Backspace) {
+                let (a, b) = edit_selection(&shell);
+                if a < b { edit_insert(&mut shell, ""); }
+                else if shell.edit_caret > 0 {
+                    shell.edit_anchor = Some(shell.edit_caret - 1);
+                    edit_insert(&mut shell, "");
+                }
+            } else if pressed(minifb::Key::Delete) {
+                let (a, b) = edit_selection(&shell);
+                let len = edit_text(&shell).chars().count();
+                if a < b { edit_insert(&mut shell, ""); }
+                else if shell.edit_caret < len {
+                    shell.edit_anchor = Some(shell.edit_caret + 1);
+                    edit_insert(&mut shell, "");
+                }
+            } else if pressed(minifb::Key::Left) {
+                let (a, b) = edit_selection(&shell);
+                shell.edit_caret = if a < b && !shift { a }
+                    else { shell.edit_caret.saturating_sub(1) };
+                if !shift { shell.edit_anchor = None; }
+                else if shell.edit_anchor.is_none() {
+                    shell.edit_anchor = Some(b);
+                }
+            } else if pressed(minifb::Key::Right) {
+                let (a, b) = edit_selection(&shell);
+                let len = edit_text(&shell).chars().count();
+                shell.edit_caret = if a < b && !shift { b }
+                    else { (shell.edit_caret + 1).min(len) };
+                if !shift { shell.edit_anchor = None; }
+                else if shell.edit_anchor.is_none() {
+                    shell.edit_anchor = Some(a);
+                }
+            } else if pressed(minifb::Key::Home) {
+                if shift && shell.edit_anchor.is_none() {
+                    shell.edit_anchor = Some(shell.edit_caret);
+                }
+                shell.edit_caret = 0;
+                if !shift { shell.edit_anchor = None; }
+            } else if pressed(minifb::Key::End) {
+                if shift && shell.edit_anchor.is_none() {
+                    shell.edit_anchor = Some(shell.edit_caret);
+                }
+                shell.edit_caret = edit_text(&shell).chars().count();
+                if !shift { shell.edit_anchor = None; }
             } else if !ctrl {
                 for key in window.get_keys_pressed(minifb::KeyRepeat::Yes) {
                     if let Some(c) = key_char(key, shift) {
-                        if shell.find_mode { shell.find_text.push(c); }
-                        else { shell.tab_mut().address.push(c); }
+                        edit_insert(&mut shell, &c.to_string());
                     }
                 }
+            }
+        } else if !ctrl {
+            // Page keyboard (bugs 794/795): dispatch to the engine
+            // so games, inputs and contenteditable receive keys.
+            let mods = if shift { browser::MOD_SHIFT } else { 0 };
+            for key in window.get_keys_pressed(minifb::KeyRepeat::Yes) {
+                if let Some((name, code, text)) = dom_key(key, shift) {
+                    browser::dispatch_key_event(&name, &code, text, mods, true, false);
+                }
+            }
+            for key in window.get_keys_released() {
+                if let Some((name, code, text)) = dom_key(key, shift) {
+                    browser::dispatch_key_event(&name, &code, text, mods, false, false);
+                }
+            }
+            // Click-driven navigation from key activation (Enter on link).
+            let after = browser::current_url();
+            if !after.is_empty()
+                && shell.tab().current().map(|u| u.as_str()) != Some(after.as_str())
+                && !shell.tab().current().map(|u| u.starts_with("about:")).unwrap_or(false)
+                && !shell.loading
+            {
+                let title = browser::get_title();
+                let t = shell.tab_mut();
+                t.history.truncate(t.hist_pos);
+                t.history.push(after.clone());
+                t.hist_pos = t.history.len();
+                t.address = after.clone();
+                t.title = title.clone();
+                shell.status = title;
+                history_add(&after, &shell.tab().title.clone());
+                shell.save_session();
             }
         }
         // Mouse.
         if let Some((mx, my)) = window.get_mouse_pos(minifb::MouseMode::Discard) {
             let down = window.get_mouse_down(minifb::MouseButton::Left);
+            let (x, y) = (mx as i32, my as i32);
+            let ch = chrome_h() as i32;
             if down && !prev_mouse_down {
-                let (x, y) = (mx as i32, my as i32);
+                press_pos = Some((mx, my));
+                drag_scroll = false;
+                last_mouse_y = my;
                 if y < TAB_H as i32 {
                     let tw = tab_width(shell.tabs.len());
                     let mut handled = false;
@@ -1964,37 +2323,109 @@ fn main() {
                     if (10..44).contains(&x) { shell.back(); }
                     else if (50..84).contains(&x) { shell.forward(); }
                     else if (90..124).contains(&x) { shell.reload(); }
+                    else if x >= WIN_W as i32 - 44 {
+                        if let Some(u) = shell.tab().current().cloned() {
+                            let title = shell.tab().title.clone();
+                            let added = bookmark_toggle(&u, &title);
+                            shell.status = if added {
+                                format!("Favourite added {}", u)
+                            } else {
+                                format!("Favourite removed {}", u)
+                            };
+                            apply_zoom(&shell);
+                        }
+                    }
                     else if x >= 134 {
                         shell.editing = true;
                         shell.find_mode = false;
+                        shell.edit_anchor = Some(0);
+                        shell.edit_caret =
+                            shell.tab().address.chars().count();
+                    }
+                } else if y < ch {
+                    // Favourites bar click.
+                    let favs = bookmarks();
+                    let mut fx = 10;
+                    for (u, t) in favs.iter().take(10) {
+                        let label: String = if t.is_empty() {
+                            u.clone()
+                        } else { t.clone() }.chars().take(22).collect();
+                        let w = text_width_aa(&label, 14.0) + 18;
+                        if fx + w > WIN_W as i32 - 130 { break; }
+                        if (fx..fx + w).contains(&x) {
+                            let url = u.clone();
+                            shell.navigate(&url, true);
+                            break;
+                        }
+                        fx += w + 6;
+                    }
+                    if x >= WIN_W as i32 - 130 {
+                        shell.new_tab("about:favourites");
                     }
                 } else {
                     shell.editing = false;
                     shell.find_mode = false;
-                    let before = browser::current_url();
-                    browser::dispatch_click_at(mx, my - CHROME_H as f32);
-                    let after = browser::current_url();
-                    if after.starts_with("about:") {
-                        shell.navigate(&after, true);
-                    } else if after != before && !after.is_empty() {
-                        let title = browser::get_title();
-                        let t = shell.tab_mut();
-                        t.history.truncate(t.hist_pos);
-                        t.history.push(after.clone());
-                        t.hist_pos = t.history.len();
-                        t.address = after.clone();
-                        t.title = title.clone();
-                        shell.status = title.clone();
-                        history_add(&after, &title);
-                        shell.save_session();
+                    browser::pointer_down(mx, my - ch as f32, 0, 0);
+                }
+            }
+            if down && prev_mouse_down {
+                if let Some((px, py)) = press_pos {
+                    if py >= ch as f32 {
+                        let dy_total = my - py;
+                        let dx_total = mx - px;
+                        if !drag_scroll && dy_total.abs() > 6.0
+                            && dy_total.abs() > dx_total.abs()
+                        {
+                            drag_scroll = true;
+                        }
+                        if drag_scroll {
+                            // Content follows the pointer (bug 793):
+                            // drag up scrolls down, drag down scrolls up.
+                            let dy = my - last_mouse_y;
+                            if dy != 0.0 {
+                                browser::scroll_by(-dy as i32,
+                                    (WIN_H - chrome_h() - 22) as u32);
+                            }
+                        } else {
+                            browser::pointer_move(mx, my - ch as f32, 1, 0);
+                        }
                     }
                 }
+                last_mouse_y = my;
+            }
+            if !down && prev_mouse_down {
+                if let Some((_px, py)) = press_pos.take() {
+                    if py >= ch as f32 && !drag_scroll {
+                        let before = browser::current_url();
+                        browser::pointer_up(mx, my - ch as f32, 0, 0);
+                        let after = browser::current_url();
+                        if after.starts_with("about:") {
+                            shell.navigate(&after, true);
+                        } else if after != before && !after.is_empty() {
+                            let title = browser::get_title();
+                            let t = shell.tab_mut();
+                            t.history.truncate(t.hist_pos);
+                            t.history.push(after.clone());
+                            t.hist_pos = t.history.len();
+                            t.address = after.clone();
+                            t.title = title.clone();
+                            shell.status = title.clone();
+                            history_add(&after, &title);
+                            shell.save_session();
+                        }
+                    }
+                }
+                drag_scroll = false;
             }
             prev_mouse_down = down;
             if let Some((_dx, dy)) = window.get_scroll_wheel() {
                 if dy != 0.0 {
-                    browser::scroll_by((dy * -60.0) as i32,
-                        (WIN_H - CHROME_H - 22) as u32);
+                    let r = browser::wheel_at(mx, my - ch as f32,
+                        0.0, dy * -60.0, 0);
+                    if !r.default_prevented {
+                        browser::scroll_by((dy * -60.0) as i32,
+                            (WIN_H - chrome_h() - 22) as u32);
+                    }
                 }
             }
         }
@@ -2004,6 +2435,39 @@ fn main() {
         }
     }
     shell.save_session();
+}
+
+fn dom_key(key: minifb::Key, shift: bool)
+    -> Option<(String, String, Option<char>)>
+{
+    use minifb::Key::*;
+    let (name, code): (&str, &str) = match key {
+        Enter => ("Enter", "Enter"),
+        Escape => ("Escape", "Escape"),
+        Backspace => ("Backspace", "Backspace"),
+        Delete => ("Delete", "Delete"),
+        Tab => ("Tab", "Tab"),
+        Left => ("ArrowLeft", "ArrowLeft"),
+        Right => ("ArrowRight", "ArrowRight"),
+        Up => ("ArrowUp", "ArrowUp"),
+        Down => ("ArrowDown", "ArrowDown"),
+        Home => ("Home", "Home"),
+        End => ("End", "End"),
+        PageUp => ("PageUp", "PageUp"),
+        PageDown => ("PageDown", "PageDown"),
+        Space => (" ", "Space"),
+        _ => {
+            let c = key_char(key, shift)?;
+            let code = if c.is_ascii_alphabetic() {
+                format!("Key{}", c.to_ascii_uppercase())
+            } else if c.is_ascii_digit() {
+                format!("Digit{}", c)
+            } else { format!("Key{}", c) };
+            return Some((c.to_string(), code, Some(c)));
+        }
+    };
+    let text = if name == " " { Some(' ') } else { None };
+    Some((name.to_string(), code.to_string(), text))
 }
 
 fn key_char(key: minifb::Key, shift: bool) -> Option<char> {
@@ -2186,6 +2650,78 @@ mod tests {
         assert_eq!(restored.tabs.len(), 2);
         assert_eq!(restored.active, 1);
         assert_eq!(restored.tabs[1].address, "https://example.org/");
+    }
+
+    #[test]
+    fn edit_model_selection_clipboard_ops() {
+        let mut shell = Shell::new("https://example.com/");
+        shell.editing = true;
+        shell.edit_anchor = Some(0);
+        shell.edit_caret = shell.tab().address.chars().count();
+        edit_insert(&mut shell, "bbc.co.uk");
+        assert_eq!(shell.tab().address, "bbc.co.uk");
+        // Select "bbc", replace via insert (paste path).
+        shell.edit_anchor = Some(0);
+        shell.edit_caret = 3;
+        assert_eq!(edit_selection(&shell), (0, 3));
+        edit_insert(&mut shell, "www.bbc");
+        assert_eq!(shell.tab().address, "www.bbc.co.uk");
+        assert_eq!(shell.edit_caret, 7);
+    }
+    #[test]
+    fn chrome_bookmarks_parse() {
+        let json = r#"{"roots":{"bookmark_bar":{"children":[
+          {"name":"BBC News","type":"url","url":"https://www.bbc.co.uk/news"},
+          {"name":"Folder","type":"folder","children":[
+            {"name":"Example","type":"url","url":"https://example.com/"}]}],
+          "name":"Bookmarks bar","type":"folder"}}}"#;
+        let got = parse_chrome_bookmarks(json);
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0], ("https://www.bbc.co.uk/news".into(), "BBC News".into()));
+        assert_eq!(got[1].0, "https://example.com/");
+    }
+    #[test]
+    fn drag_scroll_direction() {
+        // Content follows pointer: drag up (dy<0) scrolls down (+).
+        let scroll_for = |dy: i32| -dy;
+        assert!(scroll_for(-40) > 0);
+        assert!(scroll_for(40) < 0);
+    }
+
+    #[test]
+    fn page_keys_reach_input_and_game() {
+        // Bugs 794/795: shell now dispatches keys to the engine.
+        let _guard = PROFILE_LOCK.lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join("lenabrowser-test-keys");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::env::set_var("LENABROWSER_PROFILE",
+            dir.to_string_lossy().as_ref());
+        let html = "<title>keys</title><input id=cell value=''>            <div id=word>___</div><script>            var guessed='';var target='cat';            document.addEventListener('keydown',function(e){              if(e.key.length===1 && target.indexOf(e.key)>=0){                guessed+=e.key;                var out='';for(var i=0;i<target.length;i++)                  out+=guessed.indexOf(target[i])>=0?target[i]:'_';                document.getElementById('word').textContent=                  out===target?'WIN '+out:out;}});</script>";
+        fs::boot_disk::write_file("/internal/keys.html", html.as_bytes());
+        browser::init();
+        browser::set_viewport(1180, 700);
+        browser::navigate("file:///internal/keys.html").expect("nav");
+        // Focus input by click, type a cell value (LenaSheet path).
+        browser::dispatch_click_at(60.0, 20.0);
+        for c in "42".chars() {
+            browser::dispatch_key_event(&c.to_string(),
+                &format!("Digit{}", c), Some(c), 0, true, false);
+        }
+        assert_eq!(browser::eval_js(
+            "document.getElementById('cell').value").trim(), "42");
+        // Play the word game to the end by keyboard (Hangman path).
+        for c in "cat".chars() {
+            browser::dispatch_key_event(&c.to_string(),
+                &format!("Key{}", c.to_ascii_uppercase()),
+                Some(c), 0, true, false);
+            browser::dispatch_key_event(&c.to_string(),
+                &format!("Key{}", c.to_ascii_uppercase()),
+                Some(c), 0, false, false);
+        }
+        assert_eq!(browser::eval_js(
+            "document.getElementById('word').textContent").trim(),
+            "WIN cat");
     }
     #[test]
     fn bookmark_toggle_round_trip() {

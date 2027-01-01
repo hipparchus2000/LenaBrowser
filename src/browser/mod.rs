@@ -1079,7 +1079,7 @@ impl Browser {
             {
                 continue;
             }
-            if self.img_count >= 32 {
+            if self.img_count >= 64 {
                 layout::register_background_image(&written, None);
                 continue;
             }
@@ -1091,7 +1091,7 @@ impl Browser {
                 .and_then(|img| {
                     let pixels = (img.width as usize)
                         * (img.height as usize);
-                    if self.img_pixels + pixels > 2_097_152 {
+                    if self.img_pixels + pixels > 8_388_608 {
                         None
                     } else {
                         self.img_pixels += pixels;
@@ -1109,6 +1109,42 @@ impl Browser {
             layout::register_background_image(&written, image);
         }
         changed
+    }
+
+    /// Pick the best srcset candidate (bug 792: BBC and most
+    /// news sites put the real image in srcset / <picture>
+    /// <source>, with a placeholder or nothing in src).
+    /// Prefer the smallest width >= 800, else the largest;
+    /// density descriptors: prefer 1x-2x.
+    fn pick_srcset(srcset: &str) -> Option<String> {
+        let mut best: Option<(f32, String)> = None;
+        let mut largest: Option<(f32, String)> = None;
+        for cand in srcset.split(',') {
+            let cand = cand.trim();
+            if cand.is_empty() { continue; }
+            // URL may contain commas only if data:; skip those.
+            let mut parts = cand.rsplitn(2, char::is_whitespace);
+            let last = parts.next().unwrap_or("");
+            let (url, width) = if last.ends_with('w') {
+                (parts.next().unwrap_or(cand).trim(),
+                 last[..last.len() - 1].parse::<f32>().unwrap_or(0.0))
+            } else if last.ends_with('x') {
+                (parts.next().unwrap_or(cand).trim(),
+                 last[..last.len() - 1].parse::<f32>().unwrap_or(1.0) * 800.0)
+            } else {
+                (cand, 800.0)
+            };
+            if url.is_empty() || url.starts_with("data:") { continue; }
+            if largest.as_ref().map(|(w, _)| width > *w).unwrap_or(true) {
+                largest = Some((width, url.to_string()));
+            }
+            if width >= 800.0
+                && best.as_ref().map(|(w, _)| width < *w).unwrap_or(true)
+            {
+                best = Some((width, url.to_string()));
+            }
+        }
+        best.or(largest).map(|(_, u)| u)
     }
 
     fn load_new_images(&mut self) -> bool {
@@ -1130,13 +1166,40 @@ impl Browser {
         };
         // Collect (dom_path, src) for stale imgs first:
         // fetching needs &self and must not hold the lock.
-        fn collect(elem: &html::Element, path: &str, out: &mut Vec<(String, String)>) {
+        fn collect(elem: &html::Element, path: &str,
+                   picture_srcset: Option<&str>,
+                   out: &mut Vec<(String, String, f32)>) {
+            // <picture><source srcset> applies to its <img>.
+            let mut pic = picture_srcset;
+            if elem.tag == "picture" {
+                for child in elem.children.iter() {
+                    if let html::Node::Element(c) = child {
+                        if c.tag == "source" {
+                            if let Some(ss) = c.get_attr("srcset") {
+                                pic = Some(ss);
+                            }
+                        }
+                    }
+                }
+            }
             if elem.tag == "img" {
-                if let Some(src) = elem.get_attr("src") {
-                    if !src.is_empty()
-                        && elem.image_src.as_deref() != Some(src)
-                    {
-                        out.push((String::from(path), String::from(src)));
+                let src = elem.get_attr("srcset")
+                    .and_then(|ss| Browser::pick_srcset(ss))
+                    .or_else(|| pic.and_then(Browser::pick_srcset))
+                    .or_else(|| elem.get_attr("data-srcset")
+                        .and_then(|ss| Browser::pick_srcset(ss)))
+                    .or_else(|| elem.get_attr("src")
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.to_string()))
+                    .or_else(|| elem.get_attr("data-src")
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.to_string()));
+                if let Some(src) = src {
+                    if elem.image_src.as_deref() != Some(src.as_str()) {
+                        let w = elem.get_attr("width")
+                            .and_then(|v| v.parse::<f32>().ok())
+                            .unwrap_or(0.0);
+                        out.push((String::from(path), src, w));
                     }
                 }
             }
@@ -1147,15 +1210,21 @@ impl Browser {
                     } else {
                         alloc::format!("{}/{}", path, i)
                     };
-                    collect(child_elem, &child_path, out);
+                    collect(child_elem, &child_path, pic, out);
                 }
             }
         }
-        let mut imgs: Vec<(String, String)> = Vec::new();
-        collect(&doc_rc.lock().root, "", &mut imgs);
+        let mut imgs: Vec<(String, String, f32)> = Vec::new();
+        collect(&doc_rc.lock().root, "", None, &mut imgs);
+        // Widest first so hero images are not starved by icons
+        // hitting the page image cap (bug 792).
+        imgs.sort_by(|a, b| b.2.partial_cmp(&a.2)
+            .unwrap_or(core::cmp::Ordering::Equal));
+        let imgs: Vec<(String, String)> =
+            imgs.into_iter().map(|(p, s, _)| (p, s)).collect();
         let mut changed = false;
         for (path, src) in imgs.iter() {
-            if self.img_count >= 32 {
+            if self.img_count >= 64 {
                 println!("[browser] img skipped (page image cap): {}", src);
                 // Record the attempt so the cap does not make
                 // every later sweep re-log the same skip.
@@ -1206,7 +1275,7 @@ impl Browser {
                 let pixels = (anim.width as usize)
                     * (anim.height as usize)
                     * anim.frames.len();
-                if self.img_pixels + pixels > 2_097_152 {
+                if self.img_pixels + pixels > 8_388_608 {
                     println!("[browser] img skipped (page pixel cap): {}", src);
                     continue;
                 }
@@ -1251,7 +1320,7 @@ impl Browser {
             match image::decode(&bytes) {
                 Ok(img) => {
                     let pixels = (img.width as usize) * (img.height as usize);
-                    if self.img_pixels + pixels > 2_097_152 {
+                    if self.img_pixels + pixels > 8_388_608 {
                         println!("[browser] img skipped (page pixel cap): {}", src);
                         continue;
                     }
@@ -1310,7 +1379,7 @@ impl Browser {
         }
         for url in content_urls {
             if self.content_img_attempted.contains(&url)
-                || self.img_count >= 32
+                || self.img_count >= 64
             {
                 continue;
             }
@@ -1331,7 +1400,7 @@ impl Browser {
                 Ok(img) => {
                     let pixels =
                         (img.width as usize) * (img.height as usize);
-                    if self.img_pixels + pixels > 2_097_152 {
+                    if self.img_pixels + pixels > 8_388_608 {
                         println!(
                             "[browser] content img skipped (page pixel cap): {}",
                             url);
