@@ -931,6 +931,7 @@ pub struct LayoutStyles {
     pub line_height_len: Option<String>,
     pub white_space: WhiteSpace,
     pub visibility_hidden: bool,
+    pub pointer_events_none: bool,
     pub opacity: f32,
     pub z_index: i32,
     pub z_auto: bool,
@@ -1123,6 +1124,7 @@ impl LayoutStyles {
             line_height_len: None,
             white_space: WhiteSpace::Normal,
             visibility_hidden: false,
+            pointer_events_none: false,
             opacity: 1.0,
             z_index: 0,
             z_auto: true,
@@ -1256,6 +1258,7 @@ impl LayoutStyles {
         s.white_space = parent.white_space;
         s.break_word = parent.break_word;
         s.visibility_hidden = parent.visibility_hidden;
+        s.pointer_events_none = parent.pointer_events_none;
         s.visibility_collapse = parent.visibility_collapse;
         s.letter_spacing = parent.letter_spacing;
         s.list_style_none = parent.list_style_none;
@@ -5005,6 +5008,7 @@ fn apply_declaration(
             "grid-row-start" => { styles.grid_row_start = inherited.grid_row_start.clone(); true }
             "grid-row-end" => { styles.grid_row_end = inherited.grid_row_end.clone(); true }
             "text-align" => { styles.text_align = inherited.text_align; true }
+            "pointer-events" => { styles.pointer_events_none = inherited.pointer_events_none; true }
             "visibility" => {
                 styles.visibility_hidden = inherited.visibility_hidden;
                 styles.visibility_collapse = inherited.visibility_collapse;
@@ -5124,6 +5128,7 @@ fn apply_declaration(
                 return;
             }
             "opacity" => { styles.opacity = 1.0; return; }
+            "pointer-events" if low == "initial" => { styles.pointer_events_none = false; return; }
             "position" => { styles.position = Position::Static; return; }
             "float" => { styles.float = Float::None; return; }
             "visibility" => {
@@ -5562,6 +5567,9 @@ fn apply_declaration(
             styles.visibility_hidden = low == "hidden" || low == "collapse";
             styles.visibility_collapse = low == "collapse";
             styles.visibility_collapse_specified = low == "collapse";
+        }
+        "pointer-events" => {
+            styles.pointer_events_none = low == "none";
         }
         "opacity" => {
             if let Ok(o) = v.trim_end_matches('%').parse::<f32>() {

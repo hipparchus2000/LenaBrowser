@@ -26,6 +26,17 @@ the staged roadmap is in
   the icon matches; minifb's Wayland backend gave neither on
   GNOME — bug 796). HTTP client: ureq.
 
+## alpha.4 (1 Jan 2027)
+
+Google search box click-to-type fixed (hidden /
+pointer-events:none overlays no longer steal hit-testing;
+editable-under-point focus fallback), loading indicator
+now a thick animated bar plus a Loading pill animated for
+a perceptible interval before the blocking load, small
+page text and chrome text smoother (AA atlas down to 8px,
+gamma-boosted alpha, larger tab/address/status text).
+Bugs 800/801/802.
+
 ## alpha.3 (1 Jan 2027)
 
 Window controls restored (decorated, resizable X11/XWayland

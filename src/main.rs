@@ -1716,6 +1716,9 @@ fn draw_text_aa(buf: &mut [u32], w: usize, x: i32, baseline: i32,
                             }
                         }
                         let a = acc / 9;
+                        // Gamma boost (bug 801): chrome text
+                        // (tab/address/status) looked thin.
+                        let a = 255 - (255 - a) * (255 - a) / 255;
                         blend(buf, w, pxx, py, color, a);
                     }
                 }
@@ -1820,8 +1823,8 @@ fn compose(shell: &Shell) -> Vec<u32> {
         } else { tab.title.clone() };
         let label: String = label_src.chars()
             .take(((tw - 34) / 8).max(4) as usize).collect();
-        draw_text_aa(&mut buf, WIN_W, x + 8, 24, &label, 0xFF1A1A1A, 14.0);
-        draw_text_aa(&mut buf, WIN_W, x + tw - 20, 24, "x", 0xFF666666, 14.0);
+        draw_text_aa(&mut buf, WIN_W, x + 8, 25, &label, 0xFF1A1A1A, 15.5);
+        draw_text_aa(&mut buf, WIN_W, x + tw - 20, 25, "x", 0xFF666666, 15.5);
     }
     let plus_x = 6 + shell.tabs.len() as i32 * (tw + 4);
     fill(&mut buf, WIN_W, plus_x, 4, 34, TAB_H as i32 - 4, 0xFFF2EDE3);
@@ -1856,8 +1859,8 @@ fn compose(shell: &Shell) -> Vec<u32> {
         let (a, b) = edit_selection(shell);
         let pre: String = field0.chars().take(off + a).collect();
         let sel: String = field0.chars().skip(off + a).take(b - a).collect();
-        let sx = 142 + text_width_aa(&pre, 16.0);
-        let sw = text_width_aa(&sel, 16.0).max(2);
+        let sx = 142 + text_width_aa(&pre, 17.0);
+        let sw = text_width_aa(&sel, 17.0).max(2);
         fill(&mut buf, WIN_W, sx, nav_y + 11, sw, 22, 0xFFBDD7F2);
     }
     let field = if shell.find_mode {
@@ -1866,24 +1869,27 @@ fn compose(shell: &Shell) -> Vec<u32> {
         shell.tab().address.clone()
     };
     let addr: String = field.chars().take(110).collect();
-    draw_text_aa(&mut buf, WIN_W, 142, nav_y + 29, &addr, 0xFF1A1A1A, 16.0);
+    draw_text_aa(&mut buf, WIN_W, 142, nav_y + 30, &addr, 0xFF1A1A1A, 17.0);
     if shell.editing || shell.find_mode {
         let off = if shell.find_mode { 6 } else { 0 };
         let pre: String = addr.chars()
             .take(off + shell.edit_caret).collect();
-        let cx = 142 + text_width_aa(&pre, 16.0);
+        let cx = 142 + text_width_aa(&pre, 17.0);
         fill(&mut buf, WIN_W, cx + 2, nav_y + 13, 2, 18, 0xFF1A1A1A);
     }
-    // Loading bar: animated segment under the nav bar while a
-    // navigation is in flight (bug 789).
+    // Loading indicator (bugs 789/802): thick animated bar
+    // under the nav bar plus an unmissable pill in the page
+    // area. Alpha.2 painted one thin frame whose segment
+    // started off-screen, so Jeff never saw it.
     if shell.loading {
-        let t = (drivers::timer::elapsed_ms()
-            .saturating_sub(shell.load_start_ms) % 1200) as i32;
-        let seg = 220;
+        let elapsed = drivers::timer::elapsed_ms()
+            .saturating_sub(shell.load_start_ms);
+        let t = (elapsed % 1200) as i32;
+        fill(&mut buf, WIN_W, 0, CHROME_H as i32 - 6,
+             WIN_W as i32, 6, 0xFFD8CFBB);
+        let seg = 300;
         let x = -seg + (WIN_W as i32 + seg) * t / 1200;
-        fill(&mut buf, WIN_W, x, CHROME_H as i32 - 4, seg, 4, 0xFF2E7D32);
-        draw_text_aa(&mut buf, WIN_W, WIN_W as i32 - 110,
-            nav_y + 29, "Loading…", 0xFF2E7D32, 14.0);
+        fill(&mut buf, WIN_W, x, CHROME_H as i32 - 6, seg, 6, 0xFF2E7D32);
     }
     // Favourites bar (bug 790).
     let favs = bookmarks();
@@ -1946,11 +1952,25 @@ fn compose(shell: &Shell) -> Vec<u32> {
                  SCROLLBAR_W - 4, 3, 0xFFCC8A1E);
         }
     }
+    // Loading pill over the page (bug 802), drawn after the
+    // page framebuffer so it cannot be painted over.
+    if shell.loading {
+        let elapsed = drivers::timer::elapsed_ms()
+            .saturating_sub(shell.load_start_ms);
+        let dots = ".".repeat(1 + ((elapsed / 300) % 3) as usize);
+        let label = format!("Loading{}", dots);
+        let pw = text_width_aa(&label, 20.0) + 44;
+        let px = (WIN_W as i32 - pw) / 2;
+        let py = chrome_h() as i32 + 18;
+        fill(&mut buf, WIN_W, px, py, pw, 40, 0xFF2E7D32);
+        draw_text_aa(&mut buf, WIN_W, px + 22, py + 29,
+            &label, 0xFFFFFFFF, 20.0);
+    }
     // Status strip.
     fill(&mut buf, WIN_W, 0, WIN_H as i32 - 22, WIN_W as i32, 22, 0xFFF2EDE3);
     let st: String = format!("LenaBrowser alpha — own engine, host TLS. {}",
         shell.status).chars().take(130).collect();
-    draw_text_aa(&mut buf, WIN_W, 10, WIN_H as i32 - 6, &st, 0xFF444444, 13.0);
+    draw_text_aa(&mut buf, WIN_W, 10, WIN_H as i32 - 5, &st, 0xFF333333, 14.5);
     buf
 }
 
@@ -2214,9 +2234,19 @@ fn main() {
         }
         browser::poll_timers();
         if let Some((url, push)) = shell.pending_nav.take() {
-            // Paint one loading frame before the blocking load.
-            let buf = compose(&shell);
-            let _ = window.update_with_buffer(&buf, WIN_W, WIN_H);
+            // Bug 802: animate the loading indicator for a
+            // perceptible interval before the blocking load.
+            // One static frame (alpha.2/3) was never seen.
+            // 320ms of motion, then the load itself; the pill
+            // stays painted during the blocking navigate.
+            let start = std::time::Instant::now();
+            while start.elapsed() < std::time::Duration::from_millis(320) {
+                let buf = compose(&shell);
+                if window.update_with_buffer(&buf, WIN_W, WIN_H).is_err() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(16));
+            }
             shell.navigate_now(&url, push);
             apply_zoom(&shell);
         }
@@ -2875,6 +2905,56 @@ mod tests {
         assert_eq!(browser::eval_js(
             "document.getElementById('word').textContent").trim(),
             "WIN cat");
+    }
+    #[test]
+    fn google_like_search_box_click_type() {
+        // Bug 800: Google's form is a table with a size=57
+        // text input, hidden inputs and overlays. Clicking
+        // the visible box must focus it and typing must land.
+        let _guard = PROFILE_LOCK.lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join("lenabrowser-test-google");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::env::set_var("LENABROWSER_PROFILE",
+            dir.to_string_lossy().as_ref());
+        let html = "<title>Google</title><center><form action='/search' name='f'>            <table cellpadding='0' cellspacing='0'><tr valign='top'>            <td width='25%'>&nbsp;</td><td align='center' nowrap=''>            <input value='en' name='hl' type='hidden'>            <div style='height:32px;margin:4px 0'>            <input id='q' name='q' size='57' title='Google Search'             style='margin:0;padding:5px 8px 0 6px'></div>            <input value='Google Search' name='btnG' type='submit'>            </td><td width='25%'><a href='/advanced'>Advanced search</a></td>            </tr></table></form></center>            <div style='position:absolute;left:0;top:0;width:1180px;height:400px;visibility:hidden'></div>            <div style='position:absolute;left:0;top:0;width:1180px;height:400px;pointer-events:none'></div>";
+        fs::boot_disk::write_file("/internal/google.html", html.as_bytes());
+        browser::init();
+        browser::set_viewport(1180, 700);
+        browser::navigate("file:///internal/google.html").expect("nav");
+        // Click across the box width; at least the centre must
+        // focus and accept text.
+        let mut typed = false;
+        for x in [80.0f32, 200.0, 320.0, 440.0] {
+            for y in [30.0f32, 45.0, 60.0, 80.0] {
+                browser::dispatch_click_at(x, y);
+                for c in "cat".chars() {
+                    browser::dispatch_key_event(&c.to_string(),
+                        &format!("Key{}", c.to_ascii_uppercase()),
+                        Some(c), 0, true, false);
+                }
+                if browser::eval_js(
+                    "document.getElementById('q').value").trim() == "cat" {
+                    typed = true;
+                    break;
+                }
+                browser::eval_js(
+                    "document.getElementById('q').value=''");
+            }
+            if typed { break; }
+        }
+        assert!(typed, "Google-like search box never accepted typing");
+    }
+    #[test]
+    fn loading_indicator_visible_in_compose() {
+        // Bug 802: loading frame must contain the green pill
+        // and bar, not a thin off-screen segment.
+        let mut shell = Shell::new("https://example.com/");
+        shell.loading = true;
+        shell.load_start_ms = drivers::timer::elapsed_ms();
+        let buf = compose(&shell);
+        let green = buf.iter().filter(|&&px| px == 0xFF2E7D32).count();
+        assert!(green > 2000, "loading green pixels: {}", green);
     }
     #[test]
     fn scrollbar_thumb_geometry() {

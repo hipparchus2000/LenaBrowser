@@ -2923,8 +2923,9 @@ fn render_char(
 ) {
     // Anti-aliased proportional glyph (Noto Sans atlas) at
     // readable sizes; metrics/advances unchanged. Chess pieces
-    // and other symbols live in the atlas too. Small text keeps
-    // the crisp 8x8 bitmap.
+    // and other symbols live in the atlas too. Bug 801: small
+    // text used the jagged 8x8 bitmap below 11px; the AA atlas
+    // supersampled down to 8px is smoother, so use it there.
     let font_size = height as f32 / 1.2;
     // Vector path: large text (Weather 52px) and glyphs the
     // atlas lacks (diacritics, Greek, Cyrillic, CJK).
@@ -2948,7 +2949,7 @@ fn render_char(
             return;
         }
     }
-    if font_size >= 11.0 {
+    if font_size >= 8.0 {
         if let Some(g) = crate::drivers::vesa::font_aa::aa_glyph(ch) {
             let _unit = width as f32 / 8.0;
             let adv = g.adv4 as f32 / 4.0 * font_size / 32.0;
@@ -2978,6 +2979,9 @@ fn render_char(
                         }
                     }
                     let a = acc / 9;
+                    // Gamma boost (bug 801): linear alpha made
+                    // small stems look thin/jagged on white.
+                    let a = 255 - (255 - a) * (255 - a) / 255;
                     if a > 0 && clip.contains(px + shear, py) {
                         fb.blend_pixel(px + shear, py, color, alpha * a / 255);
                     }

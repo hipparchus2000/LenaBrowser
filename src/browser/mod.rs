@@ -2375,10 +2375,38 @@ fn find_click_path(b: &layout::LayoutBox, x: f32, y: f32, ox: f32, oy: f32) -> O
             return Some(p);
         }
     }
-    if x >= ax && x < ax + b.width && y >= ay && y < ay + b.height {
+    // Bug 800: hidden / pointer-events:none boxes must not
+    // steal the click (Google's page carries overlays that
+    // covered the search box in hit-testing). Children are
+    // still searched above: a child may re-enable visibility
+    // or pointer-events under a disabled parent.
+    if x >= ax && x < ax + b.width && y >= ay && y < ay + b.height
+        && !b.styles.visibility_hidden
+        && !b.styles.pointer_events_none
+    {
         return b.dom_path.clone();
     }
     None
+}
+
+/// All layout boxes containing (x, y) as (dom_path, area),
+/// for the editable-under-point focus fallback (bug 800).
+fn collect_boxes_at(b: &layout::LayoutBox, x: f32, y: f32,
+                    ox: f32, oy: f32, out: &mut Vec<(String, f32)>) {
+    if b.box_type == layout::BoxType::None { return; }
+    let ax = b.x + ox;
+    let ay = b.y + oy;
+    for child in &b.children {
+        collect_boxes_at(child, x, y, ax, ay, out);
+    }
+    if x >= ax && x < ax + b.width && y >= ay && y < ay + b.height
+        && !b.styles.visibility_hidden
+        && !b.styles.pointer_events_none
+    {
+        if let Some(p) = &b.dom_path {
+            out.push((p.clone(), b.width * b.height));
+        }
+    }
 }
 
 /// Resolve a possibly-relative URL against a base page URL (TK2-21,
@@ -4619,9 +4647,27 @@ impl Browser {
         if button == 0 && !r1.default_prevented && !r2.default_prevented {
             // Focus the nearest focusable ancestor-or-self; a press
             // on plain content blurs.
-            let focus_target = ancestor_paths(&hit)
+            let mut focus_target = ancestor_paths(&hit)
                 .into_iter()
                 .find(|p| self.is_focusable(p) || self.text_edit_kind(p).is_some());
+            // Bug 800: if the hit box is a non-focusable wrapper
+            // (overlapping table cell / overlay on Google) but a
+            // text-editable element is under the point, focus the
+            // smallest such editable instead of blurring.
+            if focus_target.is_none() {
+                if let Some(tree) = &self.render_context.layout_tree {
+                    let mut boxes = Vec::new();
+                    collect_boxes_at(&tree.root, x, y + self.scroll_y,
+                                     0.0, 0.0, &mut boxes);
+                    boxes.sort_by(|a, b| a.1.partial_cmp(&b.1)
+                        .unwrap_or(core::cmp::Ordering::Equal));
+                    if let Some((p, _)) = boxes.into_iter()
+                        .find(|(p, _)| self.text_edit_kind(p).is_some())
+                    {
+                        focus_target = Some(p);
+                    }
+                }
+            }
             match focus_target {
                 Some(p) => {
                     if self.focus_path.as_deref() != Some(p.as_str()) {
