@@ -1,0 +1,51 @@
+url	result	title	seconds
+https://hipparchus2000.github.io/	pass	LenaOS Team — LenaOS, LenaOS/Rattle, F64, Apps	3
+https://www.amazon.co.uk/	fail	New Tab	2
+https://www.ebay.co.uk/	fail	New Tab	2
+https://www.gov.uk/	pass	Welcome to GOV.UK	18
+https://www.nhs.uk/	fail	New Tab	31
+https://www.metoffice.gov.uk/	pass	Weather and climate change - Met Office	48
+https://www.bbc.co.uk/weather	fail	New Tab	2
+https://duckduckgo.com/	pass	DuckDuckGo - Protection. Privacy. Peace of mind.	20
+https://html.duckduckgo.com/html/?q=aberystwyth	pass	aberystwyth at DuckDuckGo	16
+https://www.reddit.com/	pass	Reddit	15
+https://x.com/	pass	X	7
+https://example.com/	pass	Example Domain	2
+https://www.linkedin.com/	pass	Log In or Sign Up | LinkedIn	19
+https://www.facebook.com/	fail		90
+https://www.instagram.com/	pass	Instagram	43
+https://www.netflix.com/gb/	pass	Netflix - Watch TV Shows Online, Watch Movies Online	31
+https://www.spotify.com/uk/	pass	Spotify - Web Player: Listen to Music, Podcasts, and Audiobooks Online	28
+https://www.bbc.co.uk/iplayer	fail	New Tab	1
+https://www.channel4.com/	pass	Channel 4 | Stream & Watch Live TV	22
+https://www.itv.com/	fail	New Tab	2
+https://www.tesco.com/	fail	New Tab	2
+https://www.sainsburys.co.uk/	fail	New Tab	2
+https://en.wikipedia.org/wiki/Aberystwyth	pass	Aberystwyth - Wikipedia	13
+https://www.argos.co.uk/	fail	New Tab	2
+https://www.currys.co.uk/	fail	New Tab	2
+https://www.johnlewis.com/	fail	New Tab	31
+https://www.rightmove.co.uk/	pass	Rightmove - UK's number one property website for properties for sale and to rent	27
+https://www.zoopla.co.uk/	fail	New Tab	7
+https://www.autotrader.co.uk/	fail	New Tab	2
+https://www.nationalrail.co.uk/	pass	The official source for trains in Great Britain | National Rail	28
+https://tfl.gov.uk/	fail	New Tab	1
+https://www.royalmail.com/	fail	New Tab	7
+https://www.postoffice.co.uk/	pass	Post Office - Helping You Get Life's Important Things Done	18
+https://www.bbc.co.uk/news	fail	New Tab	1
+https://www.moneysavingexpert.com/	fail	New Tab	2
+https://www.which.co.uk/	pass	Which? | Expert testing, reviews and advice - Which?	74
+https://stackoverflow.com/	fail	New Tab	6
+https://developer.mozilla.org/	pass	MDN Web Docs	7
+https://www.rust-lang.org/	pass	Rust Programming Language	16
+https://doc.rust-lang.org/book/	pass	The Rust Programming Language - The Rust Programming Language	11
+https://www.wikipedia.org/	pass	Wikipedia	16
+https://www.openstreetmap.org/	pass	OpenStreetMap	16
+https://www.bbc.co.uk/sport	fail	New Tab	1
+https://www.bbc.co.uk/sounds	fail	New Tab	2
+https://www.theguardian.com/uk	fail	New Tab	1
+https://ai.lounge.ai/	fail		90
+https://news.ycombinator.com/	pass	Hacker News	5
+https://github.com/	pass	GitHub · Change is constant. GitHub keeps you ahead. · GitHub · GitHub	79
+https://www.google.com/	pass	Google	59
+https://www.youtube.com/	pass	YouTube	73

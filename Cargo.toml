@@ -1,0 +1,24 @@
+[package]
+name = "lenabrowser"
+version = "0.1.0-alpha.1"
+edition = "2021"
+license = "MIT"
+description = "LenaBrowser alpha: LenaOS own browser engine on Linux, host TLS"
+
+[workspace]
+
+[dependencies]
+spin = { version = "0.9", default-features = false, features = ["use_ticket_mutex", "lazy"] }
+lazy_static = "1"
+# Host TLS (Jeff decision 1 Jan 2027): own engine, host TLS stack.
+# ureq with native-tls = OpenSSL on Linux. No rustls, no own TLS.
+ureq = { version = "3", default-features = false, features = ["native-tls", "gzip"] }
+minifb = "0.28"
+native-tls = "0.2"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+openssl = "0.10"
+
+[profile.release]
+opt-level = 2

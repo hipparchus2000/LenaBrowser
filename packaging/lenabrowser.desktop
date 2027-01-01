@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=LenaBrowser
+Comment=LenaOS own browser engine (alpha) — own engine, host TLS
+Exec=lenabrowser %u
+Icon=lenabrowser
+Terminal=false
+Categories=Network;WebBrowser;
+MimeType=text/html;x-scheme-handler/http;x-scheme-handler/https;

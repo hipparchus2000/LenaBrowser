@@ -1,0 +1,38 @@
+<!doctype html>
+<!-- Web-platform core regression page (slice 7).
+     Serve over http and screenshot; title carries results.
+     Expected: assigned=1,1 elems=1 and every typeof=function,
+     taAt=8. Shadow card must render red border, blue
+     SLOTTED-TITLE, SHADOW-CONTENT and BODY-TEXT. -->
+<html><head><title>web-platform-test</title></head><body>
+<h1>Shadow DOM test</h1>
+<my-card id="c"><span slot="title">SLOTTED-TITLE</span><span>BODY-TEXT</span></my-card>
+<div id="plain"></div>
+<script>
+class MyCard extends HTMLElement {
+  connectedCallback() {
+    var s = this.attachShadow({mode: 'open'});
+    s.innerHTML = '<style>.card{border:3px solid rgb(200,0,0);' +
+      'padding:12px;background:rgb(255,240,200)}' +
+      'h2{color:rgb(0,0,200)}</style>' +
+      '<div class="card"><h2><slot name="title"></slot></h2>' +
+      '<p>SHADOW-CONTENT</p><slot></slot></div>';
+  }
+}
+customElements.define('my-card', MyCard);
+var d = document.getElementById('plain');
+var s2 = d.attachShadow({mode: 'open'});
+s2.innerHTML = '<p>PLAIN-SHADOW <slot>fallback</slot></p>';
+var slots = document.getElementById('c').shadowRoot
+  .querySelectorAll('slot');
+document.title = 'assigned=' + slots[0].assignedNodes().length +
+  ',' + slots[1].assignedNodes().length +
+  ' elems=' + slots[0].assignedElements().length +
+  ' withResolvers=' + typeof Promise.withResolvers +
+  ' promiseTry=' + typeof Promise.try +
+  ' taAt=' + new Uint8Array([9, 8]).at(-1) +
+  ' taProto=' + typeof Uint8Array.prototype.findLast +
+  ' weakRef=' + typeof WeakRef +
+  ' abort=' + typeof AbortController +
+  ' idle=' + typeof requestIdleCallback;
+</script></body></html>
