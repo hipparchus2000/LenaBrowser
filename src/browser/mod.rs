@@ -2276,6 +2276,20 @@ impl Browser {
         true
     }
 
+    /// Current vertical scroll offset in layout px (bug 796
+    /// scroll bar thumb position).
+    pub fn scroll_offset(&self) -> f32 {
+        self.scroll_y
+    }
+
+    /// Scroll to an absolute offset (scroll bar drag / track
+    /// click), clamped like scroll_by.
+    pub fn scroll_to(&mut self, y: f32, visible_height: u32) -> bool {
+        let dy = (y - self.scroll_y).round() as i32;
+        if dy == 0 { return false; }
+        self.scroll_by(dy, visible_height)
+    }
+
     /// Current page height (layout root), if a page is loaded.
     pub fn content_height(&self) -> Option<f32> {
         self.render_context
@@ -2807,6 +2821,22 @@ pub fn scroll_by(dy: i32, visible_height: u32) -> bool {
         browser.scroll_by(dy, visible_height)
     } else {
         false
+    }
+}
+
+/// Current vertical scroll offset in layout px.
+pub fn scroll_offset() -> f32 {
+    match &*BROWSER.lock() {
+        Some(browser) => browser.scroll_offset(),
+        None => 0.0,
+    }
+}
+
+/// Scroll to an absolute offset in layout px (scroll bar).
+pub fn scroll_to(y: f32, visible_height: u32) -> bool {
+    match &mut *BROWSER.lock() {
+        Some(browser) => browser.scroll_to(y, visible_height),
+        None => false,
     }
 }
 

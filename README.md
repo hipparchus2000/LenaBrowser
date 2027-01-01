@@ -21,7 +21,19 @@ the staged roadmap is in
   the LenaOS kernel browser sources, copied 1 Jan 2027.
 - Host: sockets and **TLS (OpenSSL via native-tls)**. Jeff's
   decision 1 Jan 2027: own engine, host TLS, say so.
-- Window: minifb (X11/Wayland). HTTP client: ureq.
+- Window: minifb, X11 backend (XWayland on Wayland desktops,
+  so the window manager draws title bar/minimise/close and
+  the icon matches; minifb's Wayland backend gave neither on
+  GNOME — bug 796). HTTP client: ureq.
+
+## alpha.3 (1 Jan 2027)
+
+Window controls restored (decorated, resizable X11/XWayland
+window; resize stretches the fixed buffer, reflow-on-resize
+later), vertical scroll bar with thumb drag and track
+page-click, proper icon shipped in the package
+(hicolor 512x512) and set on the window (_NET_WM_ICON).
+Bugs 796/797.
 
 ## Run
 

@@ -1,6 +1,6 @@
 [package]
 name = "lenabrowser"
-version = "0.1.0-alpha.2"
+version = "0.1.0-alpha.3"
 edition = "2021"
 license = "MIT"
 description = "LenaBrowser alpha: LenaOS own browser engine on Linux, host TLS"
@@ -13,7 +13,11 @@ lazy_static = "1"
 # Host TLS (Jeff decision 1 Jan 2027): own engine, host TLS stack.
 # ureq with native-tls = OpenSSL on Linux. No rustls, no own TLS.
 ureq = { version = "3", default-features = false, features = ["native-tls", "gzip"] }
-minifb = "0.28"
+# X11 only (bug 796): minifb's Wayland backend sets no app_id and
+# never requests server-side decorations, so on GNOME Wayland the
+# window had no controls and no icon match. X11 runs via XWayland
+# there and the window manager draws title bar/minimise/close.
+minifb = { version = "0.28", default-features = false, features = ["x11"] }
 native-tls = "0.2"
 
 [target.'cfg(unix)'.dependencies]

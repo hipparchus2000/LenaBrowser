@@ -1767,6 +1767,41 @@ fn edit_insert(shell: &mut Shell, ins: &str) {
     set_edit_text(shell, chars.into_iter().collect(), a + n);
 }
 
+const SCROLLBAR_W: i32 = 14;
+
+/// Vertical scroll bar thumb (bug 796): returns (thumb_y,
+/// thumb_h) within a track of `track_h` px, or None when the
+/// page fits the visible area (no bar needed).
+fn scrollbar_thumb(content_h: f32, visible_h: f32, scroll_y: f32,
+                   track_h: i32) -> Option<(i32, i32)> {
+    if content_h <= visible_h + 1.0 || track_h <= 0 {
+        return None;
+    }
+    let thumb_h = ((visible_h / content_h) * track_h as f32)
+        .round().clamp(28.0, track_h as f32) as i32;
+    let max_scroll = content_h - visible_h;
+    let frac = (scroll_y / max_scroll).clamp(0.0, 1.0);
+    let thumb_y = ((track_h - thumb_h) as f32 * frac).round() as i32;
+    Some((thumb_y, thumb_h))
+}
+
+/// Scroll offset for a thumb dragged so its top sits at
+/// `thumb_y` within the track.
+fn scrollbar_scroll_for_thumb(content_h: f32, visible_h: f32,
+                              track_h: i32, thumb_y: i32) -> f32 {
+    let Some((_, thumb_h)) =
+        scrollbar_thumb(content_h, visible_h, 0.0, track_h)
+    else { return 0.0 };
+    let travel = (track_h - thumb_h).max(1) as f32;
+    (thumb_y as f32 / travel).clamp(0.0, 1.0)
+        * (content_h - visible_h).max(0.0)
+}
+
+/// Page-area geometry: (top, height) in window px.
+fn page_area() -> (i32, i32) {
+    (chrome_h() as i32, (WIN_H - chrome_h() - 22) as i32)
+}
+
 fn compose(shell: &Shell) -> Vec<u32> {
     let mut buf = vec![0xFF2B2B2Bu32; WIN_W * WIN_H];
     // Tab bar.
@@ -1894,6 +1929,23 @@ fn compose(shell: &Shell) -> Vec<u32> {
             }
         }
     });
+    // Vertical scroll bar (bug 796): track + thumb at the
+    // right edge of the page area when the page overflows.
+    {
+        let (page_top, page_h) = page_area();
+        let content_h = browser::content_height().unwrap_or(0.0);
+        if let Some((thumb_y, thumb_h)) = scrollbar_thumb(
+            content_h, page_h as f32, browser::scroll_offset(), page_h)
+        {
+            let x = WIN_W as i32 - SCROLLBAR_W;
+            fill(&mut buf, WIN_W, x, page_top, SCROLLBAR_W, page_h,
+                 0xFFE3DCCB);
+            fill(&mut buf, WIN_W, x + 2, page_top + thumb_y,
+                 SCROLLBAR_W - 4, thumb_h, 0xFF8A7D5F);
+            fill(&mut buf, WIN_W, x + 2, page_top + thumb_y,
+                 SCROLLBAR_W - 4, 3, 0xFFCC8A1E);
+        }
+    }
     // Status strip.
     fill(&mut buf, WIN_W, 0, WIN_H as i32 - 22, WIN_W as i32, 22, 0xFFF2EDE3);
     let st: String = format!("LenaBrowser alpha — own engine, host TLS. {}",
@@ -1973,6 +2025,59 @@ fn spawn_render_worker(
         Err(format!("worker exit {}", status))
     }
 }
+
+/// Bug 797: proper window icon (approved circular LenaOS
+/// logo, 64x64 RGBA generated from packaging/lenabrowser.png),
+/// set as _NET_WM_ICON on X11 so taskbar/title bar show it
+/// even before the desktop file is matched. The buffer is
+/// leaked deliberately: minifb keeps the raw pointer.
+fn base64_decode(text: &str) -> Vec<u8> {
+    let mut vals = Vec::new();
+    for c in text.bytes() {
+        let v = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => continue,
+        };
+        vals.push(v);
+    }
+    let mut out = Vec::with_capacity(vals.len() * 3 / 4);
+    for chunk in vals.chunks(4) {
+        if chunk.len() >= 2 {
+            out.push((chunk[0] << 2) | (chunk[1] >> 4));
+        }
+        if chunk.len() >= 3 {
+            out.push((chunk[1] << 4) | (chunk[2] >> 2));
+        }
+        if chunk.len() >= 4 {
+            out.push((chunk[2] << 6) | chunk[3]);
+        }
+    }
+    out
+}
+
+#[cfg(target_os = "linux")]
+fn set_window_icon(window: &mut minifb::Window) {
+    use std::convert::TryFrom;
+    // Stored base64 (text snapshot push cannot carry binaries).
+    let rgba = base64_decode(include_str!("icon64.b64"));
+    let mut argb: Vec<u64> = Vec::with_capacity(2 + 64 * 64);
+    argb.push(64);
+    argb.push(64);
+    for px in rgba.chunks_exact(4) {
+        argb.push(((px[3] as u64) << 24) | ((px[0] as u64) << 16)
+            | ((px[1] as u64) << 8) | px[2] as u64);
+    }
+    let leaked: &'static [u64] = Box::leak(argb.into_boxed_slice());
+    if let Ok(icon) = minifb::Icon::try_from(leaked) {
+        window.set_icon(icon);
+    }
+}
+#[cfg(not(target_os = "linux"))]
+fn set_window_icon(_window: &mut minifb::Window) {}
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -2072,10 +2177,22 @@ fn main() {
         return;
     }
 
+    // Bug 796: explicit decorated, resizable window. The X11
+    // backend (XWayland on Wayland desktops) lets the window
+    // manager draw title bar, minimise, maximise and close;
+    // minifb's Wayland backend gave none of those on GNOME.
+    // Resize stretches the fixed-size buffer for now (alpha);
+    // reflow-on-resize is later work, stated in README.
     let mut window = minifb::Window::new(
         "LenaBrowser alpha", WIN_W, WIN_H,
-        minifb::WindowOptions { resize: false, ..Default::default() },
-    ).expect("open window (needs X11/Wayland display)");
+        minifb::WindowOptions {
+            borderless: false,
+            title: true,
+            resize: true,
+            ..Default::default()
+        },
+    ).expect("open window (needs X11/XWayland display)");
+    set_window_icon(&mut window);
     window.set_target_fps(30);
     shell.defer_nav = true;
     apply_zoom(&shell);
@@ -2083,6 +2200,8 @@ fn main() {
     let mut press_pos: Option<(f32, f32)> = None;
     let mut drag_scroll = false;
     let mut last_mouse_y = 0.0f32;
+    // Scroll bar thumb drag: grab offset within the thumb.
+    let mut scrollbar_grab: Option<i32> = None;
     while window.is_open() {
         let ctrl = window.is_key_down(minifb::Key::LeftCtrl)
             || window.is_key_down(minifb::Key::RightCtrl);
@@ -2362,6 +2481,31 @@ fn main() {
                     if x >= WIN_W as i32 - 130 {
                         shell.new_tab("about:favourites");
                     }
+                } else if x >= WIN_W as i32 - SCROLLBAR_W
+                    && scrollbar_thumb(
+                        browser::content_height().unwrap_or(0.0),
+                        page_area().1 as f32,
+                        browser::scroll_offset(), page_area().1).is_some()
+                {
+                    // Scroll bar (bug 796): thumb drag, or
+                    // track click pages toward the click.
+                    let (page_top, page_h) = page_area();
+                    let content_h =
+                        browser::content_height().unwrap_or(0.0);
+                    let (thumb_y, thumb_h) = scrollbar_thumb(
+                        content_h, page_h as f32,
+                        browser::scroll_offset(), page_h).unwrap();
+                    let rel = y - page_top;
+                    if (thumb_y..thumb_y + thumb_h).contains(&rel) {
+                        scrollbar_grab = Some(rel - thumb_y);
+                    } else {
+                        let page = page_h as f32 * 0.9;
+                        let dir = if rel < thumb_y { -page } else { page };
+                        browser::scroll_by(dir as i32, page_h as u32);
+                        scrollbar_grab = Some(thumb_h / 2);
+                    }
+                    shell.editing = false;
+                    shell.find_mode = false;
                 } else {
                     shell.editing = false;
                     shell.find_mode = false;
@@ -2369,7 +2513,15 @@ fn main() {
                 }
             }
             if down && prev_mouse_down {
-                if let Some((px, py)) = press_pos {
+                if let Some(grab) = scrollbar_grab {
+                    let (page_top, page_h) = page_area();
+                    let content_h =
+                        browser::content_height().unwrap_or(0.0);
+                    let thumb_y = y - page_top - grab;
+                    let target = scrollbar_scroll_for_thumb(
+                        content_h, page_h as f32, page_h, thumb_y);
+                    browser::scroll_to(target, page_h as u32);
+                } else if let Some((px, py)) = press_pos {
                     if py >= ch as f32 {
                         let dy_total = my - py;
                         let dx_total = mx - px;
@@ -2394,8 +2546,9 @@ fn main() {
                 last_mouse_y = my;
             }
             if !down && prev_mouse_down {
+                let was_scrollbar = scrollbar_grab.take().is_some();
                 if let Some((_px, py)) = press_pos.take() {
-                    if py >= ch as f32 && !drag_scroll {
+                    if py >= ch as f32 && !drag_scroll && !was_scrollbar {
                         let before = browser::current_url();
                         browser::pointer_up(mx, my - ch as f32, 0, 0);
                         let after = browser::current_url();
@@ -2722,6 +2875,48 @@ mod tests {
         assert_eq!(browser::eval_js(
             "document.getElementById('word').textContent").trim(),
             "WIN cat");
+    }
+    #[test]
+    fn scrollbar_thumb_geometry() {
+        // Page fits: no bar.
+        assert_eq!(scrollbar_thumb(500.0, 700.0, 0.0, 700), None);
+        // Long page at top: thumb at 0, height ~ visible share.
+        let (y0, h) = scrollbar_thumb(2800.0, 700.0, 0.0, 700).unwrap();
+        assert_eq!(y0, 0);
+        assert_eq!(h, 175);
+        // Scrolled to bottom: thumb ends at track bottom.
+        let (y1, h1) =
+            scrollbar_thumb(2800.0, 700.0, 2100.0, 700).unwrap();
+        assert_eq!(y1 + h1, 700);
+        // Halfway.
+        let (ym, _) =
+            scrollbar_thumb(2800.0, 700.0, 1050.0, 700).unwrap();
+        assert_eq!(ym, 263); // (700-175)/2 rounded
+        // Drag mapping round-trips.
+        let target =
+            scrollbar_scroll_for_thumb(2800.0, 700.0, 700, y1);
+        assert!((target - 2100.0).abs() < 1.0, "{}", target);
+        // Tiny visible share clamps to minimum thumb.
+        let (_, hmin) =
+            scrollbar_thumb(100_000.0, 700.0, 0.0, 700).unwrap();
+        assert_eq!(hmin, 28);
+    }
+    #[test]
+    fn icon_assets_present() {
+        // Bug 797: desktop entry icon name must have a file,
+        // and the embedded window icon must be 64x64 RGBA.
+        let root = env!("CARGO_MANIFEST_DIR");
+        let png = base64_decode(&std::fs::read_to_string(
+            format!("{}/packaging/lenabrowser.png.b64", root))
+            .expect("packaging/lenabrowser.png.b64"));
+        assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+        assert_eq!(png.len(), 66769);
+        let desktop = std::fs::read_to_string(
+            format!("{}/packaging/lenabrowser.desktop", root))
+            .unwrap();
+        assert!(desktop.contains("Icon=lenabrowser"));
+        assert_eq!(base64_decode(include_str!("icon64.b64")).len(),
+                   64 * 64 * 4);
     }
     #[test]
     fn bookmark_toggle_round_trip() {
