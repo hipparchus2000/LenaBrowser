@@ -123,6 +123,7 @@ pub struct Regex {
     pub multiline: bool,
     pub dot_all: bool,
     pub sticky: bool,
+    pub has_indices: bool,
     root: Node,
     pub group_count: usize,
     /// Stage 63 (regex): named-group names, 0-based — index `i`
@@ -151,6 +152,7 @@ impl Regex {
             multiline: false,
             dot_all: false,
             sticky: false,
+            has_indices: false,
             root,
             group_count: p.groups,
             group_names: p.group_names,
@@ -162,7 +164,8 @@ impl Regex {
                 'm' => rx.multiline = true,
                 's' => rx.dot_all = true,
                 'y' => rx.sticky = true,
-                'u' | 'd' => {}
+                'd' => rx.has_indices = true,
+                'u' => {}
                 _ => return Err(()),
             }
         }
@@ -173,6 +176,9 @@ impl Regex {
     /// flags this engine tracks are emitted).
     pub fn flags_string(&self) -> String {
         let mut out = String::new();
+        if self.has_indices {
+            out.push('d');
+        }
         if self.global {
             out.push('g');
         }

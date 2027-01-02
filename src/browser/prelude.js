@@ -3591,4 +3591,567 @@ if (typeof G.createImageBitmap === 'undefined') {
   };
 }
 
+
+// ---- Chrome-compat gaps found by site comparison (2 Jan 2027) ----
+// Each is feature-detected; honest stubs say so in comments.
+
+// Constructible EventTarget (native one throws Illegal
+// constructor; frameworks subclass it). Self-contained
+// listener list; native elements keep native dispatch.
+(function () {
+  var ok = false;
+  try { ok = !!new G.EventTarget(); } catch (e) { ok = false; }
+  if (ok) return;
+  function EventTarget() { this.__listeners = {}; }
+  EventTarget.prototype.addEventListener = function (type, fn, opts) {
+    if (typeof fn !== 'function') return;
+    var list = this.__listeners[type] ||
+      (this.__listeners[type] = []);
+    for (var i = 0; i < list.length; i++) {
+      if (list[i].fn === fn) return;
+    }
+    list.push({ fn: fn, once: !!(opts && opts.once) });
+  };
+  EventTarget.prototype.removeEventListener = function (type, fn) {
+    var list = this.__listeners[type];
+    if (!list) return;
+    this.__listeners[type] = list.filter(function (e) {
+      return e.fn !== fn;
+    });
+  };
+  EventTarget.prototype.dispatchEvent = function (ev) {
+    var list = (this.__listeners[ev.type] || []).slice();
+    try { ev.target = this; ev.currentTarget = this; } catch (e) {}
+    for (var i = 0; i < list.length; i++) {
+      list[i].fn.call(this, ev);
+      if (list[i].once) this.removeEventListener(ev.type, list[i].fn);
+    }
+    return !ev.defaultPrevented;
+  };
+  G.EventTarget = EventTarget;
+})();
+
+// visualViewport: mirrors window size/scroll (no pinch zoom).
+if (typeof G.visualViewport === 'undefined') {
+  var vvListeners = {};
+  G.visualViewport = {
+    get width() { return G.innerWidth; },
+    get height() { return G.innerHeight; },
+    offsetLeft: 0, offsetTop: 0, pageLeft: 0,
+    get pageTop() { return G.scrollY || 0; },
+    scale: 1,
+    addEventListener: function (t, fn) {
+      (vvListeners[t] || (vvListeners[t] = [])).push(fn);
+    },
+    removeEventListener: function (t, fn) {
+      if (vvListeners[t]) vvListeners[t] =
+        vvListeners[t].filter(function (f) { return f !== fn; });
+    },
+    dispatchEvent: function () { return true; }
+  };
+}
+
+// Object.groupBy / Map.groupBy (ES2024).
+if (typeof Object.groupBy !== 'function') {
+  Object.groupBy = function (items, cb) {
+    var out = Object.create(null), i = 0;
+    for (var item of items) {
+      var key = String(cb(item, i++));
+      (out[key] || (out[key] = [])).push(item);
+    }
+    return out;
+  };
+}
+if (typeof Map.groupBy !== 'function') {
+  Map.groupBy = function (items, cb) {
+    var out = new Map(), i = 0;
+    for (var item of items) {
+      var key = cb(item, i++);
+      if (!out.has(key)) out.set(key, []);
+      out.get(key).push(item);
+    }
+    return out;
+  };
+}
+
+// Array.fromAsync.
+if (typeof Array.fromAsync !== 'function') {
+  Array.fromAsync = function (items, mapFn, thisArg) {
+    var out = [], i = 0;
+    function step(it) {
+      return Promise.resolve(it.next()).then(function (r) {
+        if (r.done) return out;
+        var v = mapFn ? mapFn.call(thisArg, r.value, i) : r.value;
+        i++;
+        return Promise.resolve(v).then(function (mv) {
+          out.push(mv); return step(it);
+        });
+      });
+    }
+    var it;
+    if (items && typeof items[Symbol.asyncIterator] === 'function') {
+      it = items[Symbol.asyncIterator]();
+    } else if (items && typeof items[Symbol.iterator] === 'function') {
+      it = items[Symbol.iterator]();
+    } else {
+      return Promise.reject(new TypeError('Array.fromAsync: not iterable'));
+    }
+    return step(it);
+  };
+}
+
+// Set/Map constructors: native ones are plain objects with
+// no .prototype (typeof Set !== 'function' breaks frameworks
+// and Set.prototype.union assignment). JS wrappers with
+// SameValueZero semantics; iteration/forEach/size included.
+(function () {
+  function same(a, b) { return a === b || (a !== a && b !== b); }
+  function LenaSet(iterable) {
+    if (!(this instanceof LenaSet)) {
+      throw new TypeError("Constructor Set requires 'new'");
+    }
+    this.__vals = [];
+    if (iterable != null) {
+      var self = this;
+      // forEach first: engine for-of does not yet honour
+      // Symbol.iterator on plain JS objects.
+      if (typeof iterable.forEach === 'function') {
+        iterable.forEach(function (v) { self.add(v); });
+      } else {
+        for (var v of iterable) self.add(v);
+      }
+    }
+  }
+  LenaSet.prototype.add = function (v) {
+    if (!this.has(v)) this.__vals.push(v === 0 ? 0 : v);
+    return this;
+  };
+  LenaSet.prototype.has = function (v) {
+    for (var i = 0; i < this.__vals.length; i++) {
+      if (same(this.__vals[i], v)) return true;
+    }
+    return false;
+  };
+  LenaSet.prototype.delete = function (v) {
+    for (var i = 0; i < this.__vals.length; i++) {
+      if (same(this.__vals[i], v)) {
+        this.__vals.splice(i, 1); return true;
+      }
+    }
+    return false;
+  };
+  LenaSet.prototype.clear = function () { this.__vals = []; };
+  LenaSet.prototype.forEach = function (cb, thisArg) {
+    var vals = this.__vals.slice();
+    for (var i = 0; i < vals.length; i++) {
+      cb.call(thisArg, vals[i], vals[i], this);
+    }
+  };
+  function iterOf(vals, mode) {
+    var i = 0;
+    var it = { next: function () {
+      if (i >= vals.length) return { done: true, value: undefined };
+      var v = vals[i++];
+      return { done: false,
+        value: mode === 'entries' ? [v, v] : v };
+    } };
+    it[Symbol.iterator] = function () { return it; };
+    return it;
+  }
+  LenaSet.prototype.keys = function () {
+    return iterOf(this.__vals.slice(), 'keys');
+  };
+  LenaSet.prototype.values = LenaSet.prototype.keys;
+  LenaSet.prototype.entries = function () {
+    return iterOf(this.__vals.slice(), 'entries');
+  };
+  LenaSet.prototype[Symbol.iterator] = LenaSet.prototype.keys;
+  Object.defineProperty(LenaSet.prototype, 'size', {
+    get: function () { return this.__vals.length; }
+  });
+  function toSet(other) {
+    if (other instanceof LenaSet) return other;
+    var s = new LenaSet();
+    if (other && typeof other.forEach === 'function') {
+      other.forEach(function (v) { s.add(v); });
+      return s;
+    }
+    for (var v of other) s.add(v);
+    return s;
+  }
+  LenaSet.prototype.union = function (other) {
+    var out = new LenaSet(this);
+    toSet(other).forEach(function (v) { out.add(v); });
+    return out;
+  };
+  LenaSet.prototype.intersection = function (other) {
+    var o = toSet(other), out = new LenaSet();
+    this.forEach(function (v) { if (o.has(v)) out.add(v); });
+    return out;
+  };
+  LenaSet.prototype.difference = function (other) {
+    var o = toSet(other), out = new LenaSet();
+    this.forEach(function (v) { if (!o.has(v)) out.add(v); });
+    return out;
+  };
+  LenaSet.prototype.symmetricDifference = function (other) {
+    var o = toSet(other), out = new LenaSet(), self = this;
+    this.forEach(function (v) { if (!o.has(v)) out.add(v); });
+    o.forEach(function (v) { if (!self.has(v)) out.add(v); });
+    return out;
+  };
+  LenaSet.prototype.isSubsetOf = function (other) {
+    var o = toSet(other), ok = true;
+    this.forEach(function (v) { if (!o.has(v)) ok = false; });
+    return ok;
+  };
+  LenaSet.prototype.isSupersetOf = function (other) {
+    var self = this, ok = true;
+    toSet(other).forEach(function (v) {
+      if (!self.has(v)) ok = false;
+    });
+    return ok;
+  };
+  LenaSet.prototype.isDisjointFrom = function (other) {
+    var o = toSet(other), ok = true;
+    this.forEach(function (v) { if (o.has(v)) ok = false; });
+    return ok;
+  };
+  if (typeof G.Set !== 'function' || !G.Set.prototype) {
+    G.Set = LenaSet;
+  }
+
+  function LenaMap(iterable) {
+    if (!(this instanceof LenaMap)) {
+      throw new TypeError("Constructor Map requires 'new'");
+    }
+    this.__keys = []; this.__vals = [];
+    if (iterable != null) {
+      var self = this;
+      if (iterable instanceof LenaMap) {
+        iterable.forEach(function (v, k) { self.set(k, v); });
+      } else {
+        for (var pair of iterable) this.set(pair[0], pair[1]);
+      }
+    }
+  }
+  LenaMap.prototype.__idx = function (k) {
+    for (var i = 0; i < this.__keys.length; i++) {
+      if (same(this.__keys[i], k)) return i;
+    }
+    return -1;
+  };
+  LenaMap.prototype.set = function (k, v) {
+    var i = this.__idx(k);
+    if (i >= 0) this.__vals[i] = v;
+    else { this.__keys.push(k === 0 ? 0 : k); this.__vals.push(v); }
+    return this;
+  };
+  LenaMap.prototype.get = function (k) {
+    var i = this.__idx(k);
+    return i >= 0 ? this.__vals[i] : undefined;
+  };
+  LenaMap.prototype.has = function (k) { return this.__idx(k) >= 0; };
+  LenaMap.prototype.delete = function (k) {
+    var i = this.__idx(k);
+    if (i < 0) return false;
+    this.__keys.splice(i, 1); this.__vals.splice(i, 1);
+    return true;
+  };
+  LenaMap.prototype.clear = function () {
+    this.__keys = []; this.__vals = [];
+  };
+  LenaMap.prototype.forEach = function (cb, thisArg) {
+    var ks = this.__keys.slice(), vs = this.__vals.slice();
+    for (var i = 0; i < ks.length; i++) {
+      cb.call(thisArg, vs[i], ks[i], this);
+    }
+  };
+  function mapIter(map, mode) {
+    var ks = map.__keys.slice(), vs = map.__vals.slice(), i = 0;
+    var it = { next: function () {
+      if (i >= ks.length) return { done: true, value: undefined };
+      var idx = i++;
+      return { done: false, value: mode === 'keys' ? ks[idx] :
+        mode === 'values' ? vs[idx] : [ks[idx], vs[idx]] };
+    } };
+    it[Symbol.iterator] = function () { return it; };
+    return it;
+  }
+  LenaMap.prototype.keys = function () { return mapIter(this, 'keys'); };
+  LenaMap.prototype.values = function () {
+    return mapIter(this, 'values');
+  };
+  LenaMap.prototype.entries = function () {
+    return mapIter(this, 'entries');
+  };
+  LenaMap.prototype[Symbol.iterator] = LenaMap.prototype.entries;
+  Object.defineProperty(LenaMap.prototype, 'size', {
+    get: function () { return this.__keys.length; }
+  });
+  if (typeof G.Map !== 'function' || !G.Map.prototype) {
+    var groupBy = G.Map && G.Map.groupBy;
+    G.Map = LenaMap;
+    if (groupBy) G.Map.groupBy = groupBy;
+  }
+})();
+
+// performance entries: mark/measure/getEntriesByType/ByName.
+(function () {
+  var perf = G.performance;
+  if (!perf || typeof perf.getEntriesByType === 'function') return;
+  var entries = [];
+  perf.mark = function (name) {
+    var e = { name: String(name), entryType: 'mark',
+      startTime: perf.now(), duration: 0 };
+    entries.push(e); return e;
+  };
+  perf.measure = function (name, start, end) {
+    function t(v) {
+      if (typeof v === 'number') return v;
+      for (var i = entries.length - 1; i >= 0; i--) {
+        if (entries[i].name === v) return entries[i].startTime;
+      }
+      return 0;
+    }
+    var s = start === undefined ? 0 : t(start);
+    var e2 = end === undefined ? perf.now() : t(end);
+    var entry = { name: String(name), entryType: 'measure',
+      startTime: s, duration: Math.max(0, e2 - s) };
+    entries.push(entry); return entry;
+  };
+  perf.getEntriesByType = function (type) {
+    return entries.filter(function (e) {
+      return e.entryType === type;
+    });
+  };
+  perf.getEntriesByName = function (name, type) {
+    return entries.filter(function (e) {
+      return e.name === name &&
+        (type === undefined || e.entryType === type);
+    });
+  };
+  perf.getEntries = function () { return entries.slice(); };
+  perf.clearMarks = function (name) {
+    entries = entries.filter(function (e) {
+      return !(e.entryType === 'mark' &&
+        (name === undefined || e.name === name));
+    });
+  };
+  perf.clearMeasures = function (name) {
+    entries = entries.filter(function (e) {
+      return !(e.entryType === 'measure' &&
+        (name === undefined || e.name === name));
+    });
+  };
+})();
+
+// navigator.share/canShare: no OS share sheet; canShare
+// false and share rejects, so sites fall back to copy-link.
+if (typeof navigator !== 'undefined' &&
+    typeof navigator.canShare !== 'function') {
+  navigator.canShare = function () { return false; };
+  navigator.share = function () {
+    return Promise.reject(new Error('Share not available'));
+  };
+}
+
+// Notification: permission denied stub (sites check first).
+def('Notification', (function () {
+  function Notification() {
+    throw new Error('Notifications not available');
+  }
+  Notification.permission = 'denied';
+  Notification.requestPermission = function (cb) {
+    if (typeof cb === 'function') cb('denied');
+    return Promise.resolve('denied');
+  };
+  return Notification;
+})());
+
+// TouchEvent / Touch constructors (feature tests + synthetic).
+def('Touch', function Touch(init) {
+  init = init || {};
+  this.identifier = init.identifier || 0;
+  this.target = init.target || null;
+  this.clientX = init.clientX || 0; this.clientY = init.clientY || 0;
+  this.pageX = init.pageX || this.clientX;
+  this.pageY = init.pageY || this.clientY;
+  this.screenX = init.screenX || 0; this.screenY = init.screenY || 0;
+});
+def('TouchEvent', function TouchEvent(type, init) {
+  init = init || {};
+  var ev = new Event(type, init);
+  ev.touches = init.touches || [];
+  ev.targetTouches = init.targetTouches || [];
+  ev.changedTouches = init.changedTouches || [];
+  return ev;
+});
+
+// document/element getAnimations: no WAAPI animations yet.
+if (typeof document !== 'undefined' &&
+    typeof document.getAnimations !== 'function') {
+  document.getAnimations = function () { return []; };
+}
+if (typeof Element !== 'undefined' &&
+    typeof Element.prototype.getAnimations !== 'function') {
+  Element.prototype.getAnimations = function () { return []; };
+}
+
+// Constructable stylesheets + adoptedStyleSheets (stored;
+// rules are not yet applied to layout — honest remainder).
+def('CSSStyleSheet', (function () {
+  function CSSStyleSheet() { this.cssRules = []; this.disabled = false; }
+  CSSStyleSheet.prototype.replaceSync = function (text) {
+    this.cssRules = [];
+    var parts = String(text).split('}');
+    for (var i = 0; i < parts.length; i++) {
+      var p = parts[i].trim();
+      if (!p) continue;
+      var brace = p.indexOf('{');
+      this.cssRules.push({
+        selectorText: brace >= 0 ? p.slice(0, brace).trim() : p,
+        cssText: p + '}',
+        style: {}
+      });
+    }
+  };
+  CSSStyleSheet.prototype.replace = function (text) {
+    this.replaceSync(text); return Promise.resolve(this);
+  };
+  CSSStyleSheet.prototype.insertRule = function (rule, index) {
+    var i = index === undefined ? this.cssRules.length : index;
+    this.cssRules.splice(i, 0, { cssText: String(rule), style: {} });
+    return i;
+  };
+  CSSStyleSheet.prototype.deleteRule = function (index) {
+    this.cssRules.splice(index, 1);
+  };
+  return CSSStyleSheet;
+})());
+if (typeof document !== 'undefined' &&
+    !('adoptedStyleSheets' in document)) {
+  document.adoptedStyleSheets = [];
+}
+
+// attachInternals stub: form-associated custom elements get
+// an inert internals object instead of a crash.
+if (typeof Element !== 'undefined' &&
+    typeof Element.prototype.attachInternals !== 'function') {
+  Element.prototype.attachInternals = function () {
+    if (!this.__internals) {
+      this.__internals = {
+        form: null, labels: [], shadowRoot: null,
+        validity: { valid: true }, validationMessage: '',
+        willValidate: false,
+        setFormValue: function () {},
+        setValidity: function () {},
+        checkValidity: function () { return true; },
+        reportValidity: function () { return true; },
+        states: new Set()
+      };
+    }
+    return this.__internals;
+  };
+}
+
+// crypto.subtle.digest SHA-256 (pure JS; other algorithms
+// reject honestly). Sites hash for cache keys / SRI checks.
+(function () {
+  if (typeof G.crypto === 'undefined') G.crypto = {};
+  if (G.crypto.subtle && G.crypto.subtle.digest) return;
+  var K = [
+    0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,
+    0x923f82a4,0xab1c5ed5,0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,
+    0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,0xe49b69c1,0xefbe4786,
+    0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
+    0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,
+    0x06ca6351,0x14292967,0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,
+    0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,0xa2bfe8a1,0xa81a664b,
+    0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
+    0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,
+    0x5b9cca4f,0x682e6ff3,0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,
+    0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2];
+  function sha256(bytes) {
+    var H = [0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,
+             0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19];
+    var len = bytes.length;
+    var padded = [];
+    for (var i = 0; i < len; i++) padded.push(bytes[i]);
+    padded.push(0x80);
+    while (padded.length % 64 !== 56) padded.push(0);
+    var bits = len * 8;
+    for (var s = 56; s >= 0; s -= 8) {
+      padded.push(Math.floor(bits / Math.pow(2, s)) & 0xff);
+    }
+    function rr(x, n) { return (x >>> n) | (x << (32 - n)); }
+    var w = new Array(64);
+    for (var block = 0; block < padded.length; block += 64) {
+      var t;
+      for (t = 0; t < 16; t++) {
+        var o = block + t * 4;
+        w[t] = (padded[o] << 24) | (padded[o + 1] << 16) |
+               (padded[o + 2] << 8) | padded[o + 3];
+      }
+      for (t = 16; t < 64; t++) {
+        var s0 = rr(w[t - 15], 7) ^ rr(w[t - 15], 18) ^
+                 (w[t - 15] >>> 3);
+        var s1 = rr(w[t - 2], 17) ^ rr(w[t - 2], 19) ^
+                 (w[t - 2] >>> 10);
+        w[t] = (w[t - 16] + s0 + w[t - 7] + s1) | 0;
+      }
+      var a = H[0], b = H[1], c = H[2], d = H[3],
+          e = H[4], f = H[5], g = H[6], h = H[7];
+      for (t = 0; t < 64; t++) {
+        var S1 = rr(e, 6) ^ rr(e, 11) ^ rr(e, 25);
+        var ch = (e & f) ^ (~e & g);
+        var temp1 = (h + S1 + ch + K[t] + w[t]) | 0;
+        var S0 = rr(a, 2) ^ rr(a, 13) ^ rr(a, 22);
+        var maj = (a & b) ^ (a & c) ^ (b & c);
+        var temp2 = (S0 + maj) | 0;
+        h = g; g = f; f = e; e = (d + temp1) | 0;
+        d = c; c = b; b = a; a = (temp1 + temp2) | 0;
+      }
+      H = [(H[0] + a) | 0, (H[1] + b) | 0, (H[2] + c) | 0,
+           (H[3] + d) | 0, (H[4] + e) | 0, (H[5] + f) | 0,
+           (H[6] + g) | 0, (H[7] + h) | 0];
+    }
+    var out = new Uint8Array(32);
+    for (var i2 = 0; i2 < 8; i2++) {
+      out[i2 * 4] = (H[i2] >>> 24) & 0xff;
+      out[i2 * 4 + 1] = (H[i2] >>> 16) & 0xff;
+      out[i2 * 4 + 2] = (H[i2] >>> 8) & 0xff;
+      out[i2 * 4 + 3] = H[i2] & 0xff;
+    }
+    return out.buffer;
+  }
+  if (typeof ArrayBuffer !== 'undefined' &&
+      typeof ArrayBuffer.isView !== 'function') {
+    ArrayBuffer.isView = function (v) {
+      return !!v && typeof v === 'object' &&
+        typeof v.byteLength === 'number' && 'buffer' in v;
+    };
+  }
+  G.crypto.subtle = {
+    digest: function (algo, data) {
+      var name = typeof algo === 'string' ? algo :
+        (algo && algo.name) || '';
+      if (String(name).toUpperCase().replace('-', '') !== 'SHA256') {
+        return Promise.reject(
+          new Error('crypto.subtle: only SHA-256 supported'));
+      }
+      var bytes;
+      if (data instanceof ArrayBuffer) bytes = new Uint8Array(data);
+      else if (ArrayBuffer.isView(data)) {
+        bytes = new Uint8Array(data.buffer, data.byteOffset,
+                               data.byteLength);
+      } else {
+        return Promise.reject(new TypeError('digest: bad data'));
+      }
+      return Promise.resolve(sha256(bytes));
+    }
+  };
+})();
+
+
 })();

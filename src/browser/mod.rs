@@ -4,7 +4,8 @@
 //! A lightweight web browser engine for WebbOS.
 //! Supports HTML, CSS, JavaScript, and WebAssembly.
 
-use alloc::string::String;
+use crate::println; // kernel aggregation: macro_export in LenaOS, textual in host shell
+use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
 use alloc::sync::Arc;
@@ -667,6 +668,34 @@ impl Browser {
             self.page_principal()
         };
         let request = crate::net::http::Request::get(&full).map(|mut r| {
+            if !top_level {
+                // Chrome sends Referer (origin only cross-origin,
+                // strict-origin-when-cross-origin) and an image
+                // Accept on subresources; without them some image
+                // CDNs (BBC ichef) refuse. AVIF is not advertised:
+                // this engine cannot decode it yet.
+                r.header("Accept",
+                    "image/webp,image/png,image/jpeg,image/gif,image/svg+xml,image/*,*/*;q=0.8");
+                if let Some(init) = initiator {
+                    let origin = |u: &str| -> String {
+                        match u.find("://") {
+                            Some(i) => match u[i + 3..].find('/') {
+                                Some(j) => String::from(&u[..i + 3 + j]),
+                                None => String::from(u),
+                            },
+                            None => String::new(),
+                        }
+                    };
+                    let referer = if origin(init) == origin(&full) {
+                        String::from(init)
+                    } else {
+                        alloc::format!("{}/", origin(init))
+                    };
+                    if referer.len() > 1 {
+                        r.header("Referer", &referer);
+                    }
+                }
+            }
             r.initiator = initiator.map(String::from);
             r.top_level = top_level;
             r.principal = Some(principal);
@@ -1114,7 +1143,7 @@ impl Browser {
     /// Pick the best srcset candidate (bug 792: BBC and most
     /// news sites put the real image in srcset / <picture>
     /// <source>, with a placeholder or nothing in src).
-    /// Prefer the smallest width >= 800, else the largest;
+    /// Prefer the smallest width >= 640 (near card display size, like Chrome's sizes pick; 800w starved the pixel cap on BBC), else the largest;
     /// density descriptors: prefer 1x-2x.
     fn pick_srcset(srcset: &str) -> Option<String> {
         let mut best: Option<(f32, String)> = None;
@@ -1130,15 +1159,15 @@ impl Browser {
                  last[..last.len() - 1].parse::<f32>().unwrap_or(0.0))
             } else if last.ends_with('x') {
                 (parts.next().unwrap_or(cand).trim(),
-                 last[..last.len() - 1].parse::<f32>().unwrap_or(1.0) * 800.0)
+                 last[..last.len() - 1].parse::<f32>().unwrap_or(1.0) * 640.0)
             } else {
-                (cand, 800.0)
+                (cand, 640.0)
             };
             if url.is_empty() || url.starts_with("data:") { continue; }
             if largest.as_ref().map(|(w, _)| width > *w).unwrap_or(true) {
                 largest = Some((width, url.to_string()));
             }
-            if width >= 800.0
+            if width >= 640.0
                 && best.as_ref().map(|(w, _)| width < *w).unwrap_or(true)
             {
                 best = Some((width, url.to_string()));
@@ -2285,7 +2314,8 @@ impl Browser {
     /// Scroll to an absolute offset (scroll bar drag / track
     /// click), clamped like scroll_by.
     pub fn scroll_to(&mut self, y: f32, visible_height: u32) -> bool {
-        let dy = (y - self.scroll_y).round() as i32;
+        let dyv = y - self.scroll_y; // no_std round (kernel aggregation)
+        let dy = if dyv >= 0.0 { (dyv + 0.5) as i32 } else { (dyv - 0.5) as i32 };
         if dy == 0 { return false; }
         self.scroll_by(dy, visible_height)
     }
@@ -3569,7 +3599,6 @@ impl Browser {
             ("scrollIntoView", "__lena_fn_scroll_into_view"),
             ("setSelectionRange", "__lena_fn_set_selection"),
             ("select", "__lena_fn_select"),
-            ("getBoundingClientRect", "__lena_fn_rect"),
         ]
         .iter()
         .map(|(name, g)| (*name, self.global_value(g)))
@@ -3651,6 +3680,7 @@ impl Browser {
     }
 
     fn sync_window_props(&mut self) {
+        if let Some(js) = self.js.as_mut() { js.scroll_y = self.scroll_y as f64; }
         let win = self.window_value();
         Self::set_obj_prop(&win, "innerWidth", js::Value::Number(self.config.viewport_width as f64));
         Self::set_obj_prop(&win, "innerHeight", js::Value::Number(self.config.viewport_height as f64));
@@ -3718,13 +3748,15 @@ impl Browser {
             b: &'a layout::LayoutBox,
             ox: f32,
             oy: f32,
-            out: &mut Vec<(&'a str, f32, f32, f32, f32)>,
+            out: &mut Vec<(&'a str, f32, f32, f32, f32, f32, f32)>,
         ) {
             let ax = b.x + ox;
             let ay = b.y + oy;
             if let Some(p) = &b.dom_path {
                 if b.width > 0.0 || b.height > 0.0 {
-                    out.push((p.as_str(), ax, ay, b.width, b.height));
+                    out.push((p.as_str(), ax, ay, b.width, b.height,
+                        (b.width - b.border.left - b.border.right).max(0.0),
+                        (b.height - b.border.top - b.border.bottom).max(0.0)));
                 }
             }
             for c in &b.children {
@@ -3758,7 +3790,7 @@ impl Browser {
             while j < rects.len() && rects[j].0 == rects[i].0 {
                 j += 1;
             }
-            let (path, x, y, w, h) = rects[j - 1];
+            let (path, x, y, w, h, cw, ch) = rects[j - 1];
             i = j;
             n_paths += 1;
             // One wrapper lookup per path (the old loop did
@@ -3799,8 +3831,8 @@ impl Browser {
                 o.set("__lena_rect", rect);
                 o.set("offsetWidth", js::Value::Number(w as f64));
                 o.set("offsetHeight", js::Value::Number(h as f64));
-                o.set("clientWidth", js::Value::Number(w as f64));
-                o.set("clientHeight", js::Value::Number(h as f64));
+                o.set("clientWidth", js::Value::Number(cw as f64));
+                o.set("clientHeight", js::Value::Number(ch as f64));
                 o.set("offsetLeft", js::Value::Number(x as f64));
                 o.set("offsetTop", js::Value::Number((y + scroll_y) as f64));
             }

@@ -82,6 +82,7 @@
 //!
 //! Attribution: webbOS was written by AI (Kimi), not Jeff.
 
+use crate::println; // kernel aggregation: macro_export in LenaOS, textual in host shell
 use alloc::string::String;
 use alloc::string::ToString;
 use alloc::vec;
@@ -1647,6 +1648,18 @@ fn parse_js_number(s: &str) -> Option<f64> {
 
 /// Strict equality (`===`): same type and value; objects/arrays/
 /// functions compare by identity; NaN is never equal to anything.
+
+// JS ToInt32/ToUint32: wrap modulo 2^32. Rust `as i32` on f64
+// saturates, so 0xba7816bf|0 gave i32::MAX and >>>24 gave 127
+// instead of 186 (broke SHA-256 and other hash code).
+fn to_int32(n: f64) -> i32 {
+    if !n.is_finite() || n == 0.0 { return 0; }
+    let m = n.trunc() % 4294967296.0;
+    let m = if m < 0.0 { m + 4294967296.0 } else { m };
+    if m >= 2147483648.0 { (m - 4294967296.0) as i32 } else { m as i32 }
+}
+fn to_uint32(n: f64) -> u32 { to_int32(n) as u32 }
+
 pub fn strict_eq(a: &Value, b: &Value) -> bool {
     match (a, b) {
         (Value::Undefined, Value::Undefined) => true,
@@ -1979,6 +1992,9 @@ pub struct JsContext {
     /// the real browser window size (`set_viewport`).
     pub viewport_width: f64,
     pub viewport_height: f64,
+    /// Page scroll offset, synced by the browser slice so
+    /// getBoundingClientRect is viewport-relative like Chrome.
+    pub scroll_y: f64,
     /// Path of the focused element (`document.activeElement`).
     active_path: Option<String>,
     /// In-page clipboard text (navigator.clipboard / execCommand).
@@ -2470,6 +2486,7 @@ impl JsContext {
             current_module: None,
             viewport_width: 1024.0,
             viewport_height: 768.0,
+            scroll_y: 0.0,
             active_path: None,
             clipboard: String::new(),
             object_urls: BTreeMap::new(),
@@ -9040,7 +9057,7 @@ impl JsContext {
                     }
                     "~" => {
                         let v = self.eval_expr(operand)?;
-                        Ok(Value::Number(!(v.to_number() as i32) as f64))
+                        Ok(Value::Number(!to_int32(v.to_number()) as f64))
                     }
                     _ => Err(JsErr::Browser(BrowserError::JsError)),
                 }
@@ -9461,12 +9478,12 @@ impl JsContext {
             ">" => Ok(Value::Boolean(compare_values(&left, &right) == core::cmp::Ordering::Greater)),
             "<=" => Ok(Value::Boolean(compare_values(&left, &right) != core::cmp::Ordering::Greater)),
             ">=" => Ok(Value::Boolean(compare_values(&left, &right) != core::cmp::Ordering::Less)),
-            "&" => Ok(Value::Number((left.to_number() as i32 & right.to_number() as i32) as f64)),
-            "|" => Ok(Value::Number((left.to_number() as i32 | right.to_number() as i32) as f64)),
-            "^" => Ok(Value::Number((left.to_number() as i32 ^ right.to_number() as i32) as f64)),
-            "<<" => Ok(Value::Number(((left.to_number() as i32) << (right.to_number() as u32 & 31)) as f64)),
-            ">>" => Ok(Value::Number(((left.to_number() as i32) >> (right.to_number() as u32 & 31)) as f64)),
-            ">>>" => Ok(Value::Number((((left.to_number() as i32) as u32) >> (right.to_number() as u32 & 31)) as f64)),
+            "&" => Ok(Value::Number((to_int32(left.to_number()) & to_int32(right.to_number())) as f64)),
+            "|" => Ok(Value::Number((to_int32(left.to_number()) | to_int32(right.to_number())) as f64)),
+            "^" => Ok(Value::Number((to_int32(left.to_number()) ^ to_int32(right.to_number())) as f64)),
+            "<<" => Ok(Value::Number((to_int32(left.to_number()) << (to_uint32(right.to_number()) & 31)) as f64)),
+            ">>" => Ok(Value::Number((to_int32(left.to_number()) >> (to_uint32(right.to_number()) & 31)) as f64)),
+            ">>>" => Ok(Value::Number((to_uint32(left.to_number()) >> (to_uint32(right.to_number()) & 31)) as f64)),
             "in" => {
                 // Stage 63 (Proxy): the has trap answers for
                 // proxies; otherwise the target is asked.
@@ -10044,7 +10061,11 @@ impl JsContext {
                 "Boolean" => {
                     return Ok(Value::Boolean(args.first().map(|v| v.is_truthy()).unwrap_or(false)));
                 }
-                "Map" => {
+                // Prelude replaces Map/Set with JS constructors
+                // (prototype + Set methods); only use the native
+                // fast path while the global is still native.
+                "Map" if !matches!(self.global.get("Map"),
+                    Some(Value::Function(_))) => {
                     // Stage 61: `new Map([[k, v], ...])`.
                     let (map_val, map) = self.new_map();
                     if let Some(Value::Array(items)) = args.first() {
@@ -10059,7 +10080,8 @@ impl JsContext {
                     }
                     return Ok(map_val);
                 }
-                "Set" => {
+                "Set" if !matches!(self.global.get("Set"),
+                    Some(Value::Function(_))) => {
                     // Stage 61: `new Set([v, ...])`.
                     let (set_val, set) = self.new_set();
                     if let Some(Value::Array(items)) = args.first() {
@@ -12956,12 +12978,16 @@ impl JsContext {
                 }
             }
             "selectionDirection" => Value::String(String::from("none")),
-            "offsetWidth" | "clientWidth" | "scrollWidth" => {
+            "offsetWidth" | "scrollWidth" => {
                 Value::Number(self.element_rect(path).2)
             }
-            "offsetHeight" | "clientHeight" | "scrollHeight" => {
+            "offsetHeight" | "scrollHeight" => {
                 Value::Number(self.element_rect(path).3)
             }
+            // client* excludes borders (Chrome): a 220px box
+            // with 5px borders is offset 230, client 220.
+            "clientWidth" => Value::Number(self.element_client_size(path).0),
+            "clientHeight" => Value::Number(self.element_client_size(path).1),
             "offsetLeft" => Value::Number(self.element_rect(path).0),
             "offsetTop" => Value::Number(self.element_rect(path).1),
             "offsetParent" => match parent_path(path) {
@@ -13049,6 +13075,8 @@ impl JsContext {
             "baseURI" => Value::String(self.base_url.clone()),
             "shadowRoot" | "assignedSlot" => Value::Null,
             "attachShadow" => native_fn("attachShadow", 110,
+                native_dom_method),
+            "attachInternals" => native_fn("attachInternals", 119,
                 native_dom_method),
             "assignedNodes" => native_fn("assignedNodes", 117,
                 native_dom_method),
@@ -13608,6 +13636,31 @@ impl JsContext {
              if h > 0.0 { h } else if style_h > 0.0 { style_h } else { 20.0 })
         })
         .unwrap_or((0.0, 0.0, 0.0, 0.0))
+    }
+
+    /// clientWidth/clientHeight: border box minus borders.
+    fn element_client_size(&self, path: &str) -> (f64, f64) {
+        let (_, _, w, h) = self.element_rect(path);
+        if !path.starts_with('d') {
+            if let Some(dom) = &self.dom {
+                let doc = dom.lock();
+                if let Ok(tree) = crate::browser::layout::layout(
+                    &doc, self.viewport_width as u32,
+                    self.viewport_height as u32) {
+                    fn find(b: &crate::browser::layout::LayoutBox, path: &str)
+                        -> Option<(f64, f64)> {
+                        if b.dom_path.as_deref() == Some(path) {
+                            return Some((
+                                (b.width - b.border.left - b.border.right).max(0.0) as f64,
+                                (b.height - b.border.top - b.border.bottom).max(0.0) as f64));
+                        }
+                        b.children.iter().find_map(|c| find(c, path))
+                    }
+                    if let Some(r) = find(&tree.root, path) { return r; }
+                }
+            }
+        }
+        (w, h)
     }
 
     /// DOM element property assignment. Returns Ok(true) when the
@@ -18470,6 +18523,7 @@ impl JsContext {
         s: &str,
         m: (usize, usize, Vec<Option<(usize, usize)>>),
         group_names: &[Option<String>],
+        has_indices: bool,
     ) -> Value {
         let chars: Vec<char> = s.chars().collect();
         let o = JsObject::arc();
@@ -18503,6 +18557,44 @@ impl JsContext {
             o.lock().set("groups", Value::Object(go));
         } else {
             o.lock().set("groups", Value::Undefined);
+        }
+        if has_indices {
+            // d flag: indices[i] = [start, end] per group,
+            // indices.groups for named groups (Chrome).
+            let mut idx: Vec<Value> = Vec::new();
+            idx.push(make_array(vec![
+                Value::Number(m.0 as f64), Value::Number(m.1 as f64)]));
+            for g in m.2.iter().skip(1) {
+                idx.push(match g {
+                    Some((a, b)) => make_array(vec![
+                        Value::Number(*a as f64),
+                        Value::Number(*b as f64)]),
+                    None => Value::Undefined,
+                });
+            }
+            let idx_val = make_array(idx);
+            if group_names.iter().any(|n| n.is_some()) {
+                if let Value::Array(arr) = &idx_val {
+                    let _ = arr;
+                }
+                let go = JsObject::arc();
+                for (i, name) in group_names.iter().enumerate() {
+                    if let Some(n) = name {
+                        let v = match m.2.get(i + 1).cloned().flatten() {
+                            Some((a, b)) => make_array(vec![
+                                Value::Number(a as f64),
+                                Value::Number(b as f64)]),
+                            None => Value::Undefined,
+                        };
+                        go.lock().set(n, v);
+                    }
+                }
+                // Arrays carry no extra props here; attach via
+                // a wrapper object property is not possible, so
+                // named indices ride on the result as well.
+                o.lock().set("indicesGroups", Value::Object(go));
+            }
+            o.lock().set("indices", idx_val);
         }
         Value::Object(o)
     }
@@ -18933,8 +19025,11 @@ fn native_regexp_method(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<V
             if kind == 0 {
                 Ok(Value::Boolean(true))
             } else {
-                let names = re.lock().compiled.group_names.clone();
-                Ok(ctx.regexp_result_array(&s, m, &names))
+                let (names, hi) = {
+                    let r = re.lock();
+                    (r.compiled.group_names.clone(), r.compiled.has_indices)
+                };
+                Ok(ctx.regexp_result_array(&s, m, &names, hi))
             }
         }
         None => {
@@ -20058,8 +20153,12 @@ fn native_string_method(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<V
             } else {
                 match ctx.regexp_exec(&re, &s) {
                     Some(m) => {
-                        let names = re.lock().compiled.group_names.clone();
-                        ctx.regexp_result_array(&s, m, &names)
+                        let (names, hi) = {
+                            let r = re.lock();
+                            (r.compiled.group_names.clone(),
+                             r.compiled.has_indices)
+                        };
+                        ctx.regexp_result_array(&s, m, &names, hi)
                     }
                     None => Value::Null,
                 }
@@ -20105,8 +20204,12 @@ fn native_string_method(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<V
                     r.compiled.exec_from(&s, from)
                 };
                 let Some(m) = m else { break };
-                let names = re.lock().compiled.group_names.clone();
-                results.push(ctx.regexp_result_array(&s, (m.start, m.end, m.groups), &names));
+                let (names, hi) = {
+                    let r = re.lock();
+                    (r.compiled.group_names.clone(), r.compiled.has_indices)
+                };
+                results.push(ctx.regexp_result_array(
+                    &s, (m.start, m.end, m.groups), &names, hi));
                 from = if m.end == m.start { m.end + 1 } else { m.end };
                 if from > chars.len() {
                     break;
@@ -23740,10 +23843,13 @@ fn native_dom_method(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Valu
         }
         40 => {
             // getBoundingClientRect()
-            let (x, y, w, h) = match dom_scope_of(&this) {
+            let (x, y0, w, h) = match dom_scope_of(&this) {
                 Some(DomScope::Elem(p)) => ctx.element_rect(&p),
                 _ => (0.0, 0.0, 0.0, 0.0),
             };
+            // Viewport-relative like Chrome (element_rect is
+            // document-relative; offsetTop stays document).
+            let y = y0 - ctx.scroll_y;
             Ok(make_object(vec![
                 (String::from("x"), Value::Number(x)),
                 (String::from("y"), Value::Number(y)),
@@ -24480,6 +24586,26 @@ fn native_dom_method(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Valu
                 }
             }
             Ok(root)
+        }
+        119 => {
+            // attachInternals(): inert ElementInternals stub so
+            // form-associated custom elements do not crash.
+            Ok(make_object(vec![
+                (String::from("form"), Value::Null),
+                (String::from("labels"), make_array(Vec::new())),
+                (String::from("shadowRoot"), Value::Null),
+                (String::from("validationMessage"),
+                    Value::String(String::new())),
+                (String::from("willValidate"), Value::Boolean(false)),
+                (String::from("setFormValue"),
+                    native_fn("setFormValue", 0, native_noop)),
+                (String::from("setValidity"),
+                    native_fn("setValidity", 0, native_noop)),
+                (String::from("checkValidity"),
+                    native_fn("checkValidity", 0, native_noop_bool)),
+                (String::from("reportValidity"),
+                    native_fn("reportValidity", 0, native_noop_bool)),
+            ]))
         }
         117 | 118 => {
             // HTMLSlotElement.assignedNodes()/assignedElements():
@@ -26956,6 +27082,17 @@ fn native_ctor(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Value>) ->
                 }
                 if kind == 7 {
                     borrowed.set("errors", args.first().cloned().unwrap_or(make_array(vec![])));
+                }
+                // Error options {cause} (ES2022): new Error('x',{cause})
+                let opts_idx = if kind == 7 { 2 } else { 1 };
+                if kind != 8 {
+                    if let Some(opts) = args.get(opts_idx) {
+                        if let Ok(cause) = ctx.get_member(opts, "cause") {
+                            if !matches!(cause, Value::Undefined) {
+                                borrowed.set("cause", cause);
+                            }
+                        }
+                    }
                 }
                 if !borrowed.properties.contains_key("name") {
                     borrowed.set("name", Value::String(String::from(name)));

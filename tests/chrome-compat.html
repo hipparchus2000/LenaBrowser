@@ -1,0 +1,74 @@
+<!doctype html>
+<!-- Chrome-compat regression page (2 Jan 2027 site comparison).
+     Serve over http and screenshot; title carries results.
+     Expected: rect=230x80 offset=230x80 client=220x70 and every
+     gap check =1/function/object as labelled, sha=ba7816bf8f01cfea
+     (SHA-256 of "abc", first 16 hex). -->
+<html><head><title>chrome-compat-test</title><style>
+.box{width:220px;height:70px;border:5px solid #000}
+</style></head><body>
+<div class="box" id="b">box</div>
+<script>
+var r = [];
+function t(n, f) {
+  try { r.push(n + '=' + f()); }
+  catch (e) { r.push(n + '=ERR:' + e.message); }
+}
+var b = document.getElementById('b');
+var rc = b.getBoundingClientRect();
+r.push('rect=' + rc.width + 'x' + rc.height);
+r.push('offset=' + b.offsetWidth + 'x' + b.offsetHeight);
+r.push('client=' + b.clientWidth + 'x' + b.clientHeight);
+t('EventTarget', function () {
+  var e = new EventTarget(), hit = 0;
+  e.addEventListener('x', function () { hit = 1; });
+  e.dispatchEvent(new Event('x')); return hit;
+});
+t('visualViewport', function () { return typeof visualViewport; });
+t('groupBy', function () {
+  return Object.groupBy([1, 2, 3], function (x) {
+    return x % 2;
+  })[1].length;
+});
+t('fromAsync', function () { return typeof Array.fromAsync; });
+t('setUnion', function () {
+  return new Set([1]).union(new Set([2])).size;
+});
+t('mapGet', function () {
+  var m = new Map(); m.set('x', 5); return m.get('x');
+});
+t('errorCause', function () {
+  return new Error('x', { cause: 42 }).cause;
+});
+t('cryptoSubtle', function () {
+  return typeof crypto.subtle.digest;
+});
+t('perfEntries', function () {
+  return typeof performance.getEntriesByType;
+});
+t('share', function () { return typeof navigator.canShare; });
+t('notification', function () { return typeof Notification; });
+t('touchEvent', function () { return typeof TouchEvent; });
+t('getAnimations', function () {
+  return typeof document.getAnimations;
+});
+t('cssStyleSheet', function () {
+  var s = new CSSStyleSheet();
+  s.replaceSync('p{color:red}'); return s.cssRules.length;
+});
+t('attachInternals', function () {
+  return typeof document.createElement('div').attachInternals;
+});
+t('regexIndices', function () {
+  return /a(b)/d.exec('ab').indices[1][0];
+});
+crypto.subtle.digest('SHA-256', new Uint8Array([97, 98, 99]))
+  .then(function (h) {
+    var u = new Uint8Array(h), hex = '';
+    for (var i = 0; i < u.length; i++) {
+      hex += ('0' + u[i].toString(16)).slice(-2);
+    }
+    document.title = r.join(' ') + ' sha=' + hex.slice(0, 16);
+  });
+document.title = r.join(' ') + ' sha=pending';
+</script></body></html>
